@@ -27,7 +27,8 @@ Premier site : **Sahloul (Tunisie)**, deux pointeuses `10.216.1.21` et `10.216.1
 - Aucun PC n'est indispensable : si celui qui s'en charge est éteint, hors réseau ou en panne, un autre
   PC du même réseau prend la suite, automatiquement.
 - On voit dans TrueSight, par pointeuse : dernière synchro réussie, PC qui l'a faite, écart d'horloge,
-  erreurs ; une alerte part quand une pointeuse n'est plus remontée depuis trop longtemps.
+  erreurs ; une alerte part quand un PC essaie et échoue durablement, jamais parce qu'aucun PC n'est
+  allumé (la pointeuse garde tout).
 
 **Non-objectifs**
 - Aucun changement dans Odoo : l'API `/pointage/pointeuse/api/v1` (`hello`, `sync`), les jetons par
@@ -113,11 +114,11 @@ Pointeuse ──TCP 4370, réseau local──> PC choisi (agent TrueSight 1.6.0)
 - `pointeuses` : nom, emplacement (`site_id`, obligatoire), IP, port (4370), Comm Key (facultative,
   chiffrée), adresse Odoo (`https://…`, celle du staging d'abord), jeton Odoo (chiffré, saisi une fois,
   jamais réaffiché), intervalle (5 min), remise à l'heure (non par défaut) et son seuil (60 s), seuil
-  d'alerte (4 h sans synchro réussie), active (oui/non), état courant (§ 6.3), titulaire (dernier PC
+  d'alerte (1 h d'échecs de suite), active (oui/non), état courant (§ 6.3), titulaire (dernier PC
   ayant réussi), PC en charge + fin de la réservation (`lease_until`), prochaine synchro due,
   dernière synchro réussie, dernier écart d'horloge, dernier nombre de pointages gardés par la pointeuse,
-  empreinte des 10 premiers pointages (§ 6.2), n° de série, nom et firmware lus, depuis quand la
-  pointeuse attend un PC et temps « en retard » cumulé avec au moins un candidat en ligne (§ 6.3).
+  capacité de sa mémoire, empreinte des 10 premiers pointages (§ 6.2), n° de série, nom et firmware
+  lus, depuis quand la pointeuse attend un PC, depuis quand toutes les tentatives échouent (§ 6.3).
 - `pointeuse_pc` (une ligne par pointeuse et PC) : dernière réussite, dernier échec et sa nature,
   échecs d'affilée, pause jusqu'à (`pause_until`).
 - `pointeuse_tentatives` : une ligne par tâche confiée (heure, PC, nature : synchro ou test, résultat,
@@ -152,7 +153,8 @@ change un jeton. Chaque création, modification et action est auditée.
     `pointeuse_refuse`, `pointeuse_erreur`), n° de série, nom, firmware, plateforme, heure de la
     pointeuse, écart d'horloge, remise à l'heure faite ou non, personnes (numéro + nom) et pointages
     (numéro, heure, mode de vérification, choix Entrée/Sortie), dans l'ordre de la pointeuse. En mode
-    `identification`, seulement les nombres (personnes, pointages), jamais de nom ni de pointage.
+    `identification`, seulement les nombres (personnes, pointages), jamais de nom ni de pointage. Dans
+    les deux modes, la capacité de la mémoire de la pointeuse (pointages qu'elle peut garder).
   - L'heure est lue en dernier et l'écart calculé par le programme, qui avance l'heure juste du temps
     écoulé depuis son lancement (même règle que le relais).
 - **Ce programme ne voit jamais le jeton Odoo** : c'est l'agent qui parle à Odoo.
@@ -227,23 +229,35 @@ propre battement, dans les 30 s.
 
 **Aucun candidat** (tous éteints, en pause ou hors réseau) : état « En attente d'un PC » ; la pointeuse
 reste due et part dès qu'un candidat revient. Si **tous** les candidats échouent par
-`pointeuse_injoignable`, c'est probablement la pointeuse elle-même (coupure) : état « Pointeuse
-injoignable ». Les pauses de 15 min font qu'on la réessaie régulièrement.
+`pointeuse_injoignable`, c'est probablement la pointeuse elle-même (coupure) : état « En échec » (le
+message le dit). Les pauses de 15 min font qu'on la réessaie régulièrement.
 
-**États et alertes** (choix de Claude ; les PC de Sahloul sont sans doute tous éteints la nuit et le
-week-end, et une alerte qui sonne chaque soir ne serait plus lue) :
-- **En retard** : la pointeuse est due depuis plus du seuil (4 h par défaut) **en ne comptant que le
-  temps où au moins un PC candidat était en ligne**. C'est une vraie panne (pointeuse coupée, réseau,
-  Odoo) : alerte.
-- **En attente d'un PC** : aucun candidat en ligne. Pas d'alerte la nuit ni le week-end ; alerte
-  seulement si cela dure plus de **72 h** (cas des adresses du bureau qui changent, ou de l'agent
-  retiré des PC).
-- **Bloquée : réglage** : alerte immédiate.
-Les alertes passent par le canal n8n existant et se closent seules à la synchro réussie suivante.
+**Principe : le PC n'est qu'un transport** (précisé par Haja le 01/12/2026). La pointeuse garde tout
+son historique ; tant qu'aucun PC n'est là, les pointages attendent dans la pointeuse et partent en
+entier au retour du premier PC. Attendre n'est donc jamais une panne, et **on n'alerte jamais parce
+que personne n'a essayé**, seulement quand un PC a essayé et a échoué.
+
+**États** (page Pointeuses) : **À jour** · **En attente d'un PC** (depuis …, sans alerte ; la page
+précise si des PC de l'emplacement sont en ligne sans être sur le réseau de la pointeuse) ·
+**En échec** · **Bloquée : réglage**.
+
+**Alertes** (canal n8n existant ; chacune se clôt seule à la synchro réussie suivante) :
+- **Bloquée : réglage** : immédiate.
+- **En échec** : des PC ont réellement essayé et **toutes** leurs tentatives échouent depuis plus d'**1 h**
+  (seuil réglable). Cas typiques : pointeuse débranchée ou en panne (les salariés ne peuvent plus
+  pointer du tout : c'est la seule vraie perte possible, il faut que le site le sache), réseau du site,
+  Odoo inaccessible.
+- **Mémoire de la pointeuse à 90 %** : TrueSight n'efface jamais rien sur la pointeuse et sa mémoire
+  se remplit (Tana : 70 525 sur 100 000). Pleine, une pointeuse cesse d'enregistrer ou écrase les plus
+  anciens selon son réglage. Le programme de lecture rend la capacité de la pointeuse avec le nombre
+  de pointages.
+
+Limite acceptée : si le réseau du site change et qu'aucun PC n'est plus reconnu comme candidat, rien
+n'alerte ; la page le montre (« En attente d'un PC depuis … », PC en ligne hors du réseau).
 
 **Pointeuse occupée** : si un autre logiciel lit la pointeuse en même temps (logiciel ZKTeco sur un
 poste, par exemple), la tâche échoue en `pointeuse_erreur` ; les pauses de 5 min et l'alerte « En
-retard » couvrent le cas. TrueSight ne peut pas empêcher un autre logiciel de se connecter.
+échec » couvrent le cas. TrueSight ne peut pas empêcher un autre logiciel de se connecter.
 
 **Exemple** : à 18 h 00, le titulaire DESKTOP-27THG5O s'éteint. À la synchro due de 18 h 03, il n'est
 plus en ligne : le candidat suivant, NF1K7BC-3, la prend à son battement (≤ 30 s). Si NF1K7BC-3 se
@@ -267,9 +281,9 @@ par PC défaillant.
 ### 6.5 Écran TrueSight
 
 Nouvelle page **Pointeuses** dans le rail :
-- liste par emplacement : nom, IP, état (À jour / En retard / En attente d'un PC / Pointeuse
-  injoignable / Bloquée : réglage), dernière synchro réussie, PC qui l'a faite, écart d'horloge,
-  pointages gardés ;
+- liste par emplacement : nom, IP, état (À jour / En attente d'un PC / En échec / Bloquée : réglage),
+  dernière synchro réussie, PC qui l'a faite, écart d'horloge, pointages gardés et remplissage de la
+  mémoire ;
 - fiche : réglages (le jeton s'affiche « défini », avec « Changer le jeton »), PC candidats avec leur
   état (titulaire, en pause jusqu'à…, hors réseau), 50 dernières tentatives, boutons « Synchroniser
   maintenant », « Tester la lecture » et « Remettre en route ».
@@ -297,7 +311,8 @@ Mise en place sur le **staging** (prod plus tard, sur GO) :
 - **Serveur (pytest)** : ordre des candidats ; filtre emplacement + sous-réseau + version + en ligne ;
   réservation unique sous deux battements simultanés ; réservation expirée → candidat suivant ;
   chaque nature d'échec et sa pause ; blocage sur erreur de réglage puis « Remettre en route » ; aucun
-  candidat ; alerte au seuil puis clôture ; compte rendu refusé pour un autre agent ou une tâche close ;
+  candidat (pas d'alerte, même longtemps) ; alerte après 1 h d'échecs réels puis clôture ; alerte
+  mémoire à 90 % ; compte rendu refusé pour un autre agent ou une tâche close ;
   jeton absent de toute réponse sauf la tâche confiée, et chiffré en base ; audit.
 - **Programme `truesight-pointeuse`** : sortie JSON produite à partir d'un faux objet pyzk (personnes,
   pointages, heure, remise à l'heure au-delà du seuil seulement, mode `identification` sans nom ni
@@ -354,12 +369,13 @@ Mise en place sur le **staging** (prod plus tard, sur GO) :
   premiers pointages pour détecter une mémoire vidée ou réécrite (renvoi complet depuis la date de
   reprise).
 - Erreurs d'Odoo : 401, 404 et refus 409 = erreur de réglage (pointeuse bloquée) ; le reste = passager.
-- Alertes : « En retard » ne compte que le temps où un PC candidat était en ligne ; « En attente d'un
-  PC » n'alerte qu'au-delà de 72 h (pas d'alerte chaque nuit ni chaque week-end).
+- Alertes : réglage bloqué, 1 h d'échecs de PC qui ont réellement essayé, mémoire de la pointeuse à
+  90 % ; aucune alerte pour l'attente d'un PC.
 - PC candidats repérés par leur IP locale (nouvelle remontée de l'agent) **et** leur emplacement,
   plutôt que par essais successifs seuls ou par un nouvel emplacement « Sahloul ».
 - Ordre : titulaire, puis PC ayant déjà réussi, puis les autres par nom.
-- Durées : intervalle 5 min, réservation 4 min, pauses 5 min / 15 min / 24 h, alerte à 4 h.
+- Durées : intervalle 5 min, réservation 4 min, pauses 5 min / 15 min / 24 h, alerte après 1 h
+  d'échecs, mémoire à 90 %.
 - Remise à l'heure désactivée par défaut (règle : rien n'est écrit sur une pointeuse sans l'accord de
   Haja).
 - Réglages des pointeuses dans TrueSight, pas dans Odoo (Odoo ne peut pas redonner un jeton).

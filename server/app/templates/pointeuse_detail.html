@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}Pointeuse{% endblock %}
+
+{% block content %}
+<div id="pt-root" data-superadmin="{{ '1' if user.role == 'superadmin' else '0' }}" data-id="{{ pointeuse_id }}"></div>
+<div class="page-head">
+  <div>
+    <div class="label"><a href="{{ url_for('web.pointeuses_page') }}">Pointeuses</a> · fiche</div>
+    <h1 id="pd-title">Pointeuse</h1>
+    <p class="sub" id="pd-sub">Chargement…</p>
+  </div>
+  <div class="console-row" id="pd-actions" style="margin:0">
+    <button type="button" class="btn" data-act="sync-now">Synchroniser maintenant</button>
+    <button type="button" class="btn" data-act="test">Tester la lecture</button>
+    <button type="button" class="btn go" data-act="unblock" id="pd-unblock" hidden>Remettre en route</button>
+    <span class="form-msg" id="pd-act-msg"></span>
+  </div>
+</div>
+
+<div id="pd-missing" class="panel" hidden>
+  <div class="empty-cell">Pointeuse introuvable.</div>
+</div>
+
+<div id="pd-main">
+  <div class="panel" style="margin-bottom:14px">
+    <div class="phead"><svg class="ico"><use href="#i-clock"/></svg><h2>État</h2></div>
+    <div class="pbody"><dl class="dl" id="pd-state"></dl></div>
+  </div>
+
+  <div class="panel" style="margin-bottom:14px">
+    <div class="phead"><svg class="ico"><use href="#i-cog"/></svg><h2>Réglages</h2></div>
+    <div class="pbody">
+      <form id="pd-form" class="user-create" autocomplete="off">
+        <div class="field"><label for="f-name">Nom</label>
+          <input type="text" id="f-name" class="input" maxlength="120"></div>
+        <div class="field"><label for="f-site">Emplacement</label>
+          <select id="f-site" class="input"></select></div>
+        <div class="field"><label for="f-ip">Adresse IP</label>
+          <input type="text" id="f-ip" class="input mono"></div>
+        <div class="field"><label for="f-port">Port</label>
+          <input type="number" id="f-port" class="input w-sm" min="1" max="65535"></div>
+        <div class="field grow"><label for="f-url">Adresse Odoo</label>
+          <input type="text" id="f-url" class="input mono"></div>
+        <div class="field"><label for="f-interval">Intervalle (min)</label>
+          <input type="number" id="f-interval" class="input w-sm" min="1" max="60"></div>
+        <div class="field"><label for="f-clock">Écart d'horloge toléré (s)</label>
+          <input type="number" id="f-clock" class="input w-sm" min="10" max="3600"></div>
+        <div class="field"><label for="f-alert">Alerte « en échec » après (min)</label>
+          <input type="number" id="f-alert" class="input w-sm" min="15" max="1440"></div>
+        <div class="field"><label for="f-comm">Comm Key <span id="f-comm-state" class="text-dim"></span></label>
+          <input type="password" id="f-comm" class="input" autocomplete="new-password"
+                 placeholder="vide : inchangée"></div>
+        <div class="field"><label><input type="checkbox" id="f-setclock"> Remettre la pointeuse à l'heure</label></div>
+        <div class="field"><label><input type="checkbox" id="f-active"> Active</label></div>
+        <button type="submit" class="btn go" id="f-save">Enregistrer</button>
+        <button type="button" class="btn danger" id="f-delete">Supprimer</button>
+        <span class="form-msg" id="f-msg"></span>
+      </form>
+      <p class="sub" id="pd-ro" hidden style="margin:10px 0 0">Seul un super-administrateur peut modifier les réglages.</p>
+
+      <form id="pd-token-form" class="user-create" autocomplete="off" style="margin-top:14px">
+        <div class="field grow"><label for="t-token">Jeton Odoo <span id="t-state" class="text-dim"></span></label>
+          <input type="password" id="t-token" class="input" autocomplete="new-password"
+                 placeholder="nouveau jeton"></div>
+        <button type="submit" class="btn">Changer le jeton</button>
+        <span class="form-msg" id="t-msg"></span>
+      </form>
+    </div>
+  </div>
+
+  <div class="panel" style="margin-bottom:14px">
+    <div class="phead"><svg class="ico"><use href="#i-grid"/></svg><h2>PC candidats</h2>
+      <span class="tag" id="pd-cand-count">—</span></div>
+    <div class="scroll-y" style="max-height:none">
+      <table>
+        <thead><tr><th>PC</th><th>Rôle</th><th>En pause jusqu'à</th><th>Dernière réussite</th><th>Dernier échec</th></tr></thead>
+        <tbody id="pd-cands"></tbody>
+      </table>
+    </div>
+    <p class="sub" id="pd-offnet" style="margin:10px 17px" hidden></p>
+  </div>
+
+  <div class="panel">
+    <div class="phead"><svg class="ico"><use href="#i-activity"/></svg><h2>Tentatives</h2>
+      <span class="tag">50 dernières</span></div>
+    <div class="scroll-y sticky-head" style="max-height:none">
+      <table>
+        <thead><tr><th>Début</th><th>PC</th><th>Type</th><th>Résultat</th><th>Envoyés</th><th>Créés</th><th>Déjà</th><th>Anomalies</th><th>Durée</th><th>Message</th></tr></thead>
+        <tbody id="pd-tents"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/pointeuse_detail.js') }}"></script>
+{% endblock %}

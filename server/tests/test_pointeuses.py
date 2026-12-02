@@ -1487,3 +1487,29 @@ def test_non_object_json_body_is_400_not_500(app, admin_session):
                             ("post", f"/api/v1/pointeuses/{pid}/token")):
             r = getattr(admin_session, method)(url, json=body)
             assert r.status_code == 400, (method, url, body, r.status_code)
+
+
+# --- Page Pointeuses du tableau de bord (rendu) ---
+
+def test_pointeuses_pages_render_for_admin(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    r = admin_session.get("/pointeuses")
+    assert r.status_code == 200 and "Pointeuses" in r.get_data(as_text=True)
+    r = admin_session.get(f"/pointeuses/{pid}")
+    html = r.get_data(as_text=True)
+    assert r.status_code == 200 and "Pointeuse" in html and pid in html
+    assert admin_session.get("/pointeuses/pas-un-uuid").status_code == 200
+
+
+def test_pointeuses_link_in_rail_for_admin(admin_session):
+    html = admin_session.get("/", follow_redirects=True).get_data(as_text=True)
+    assert 'href="/pointeuses"' in html
+
+
+def test_pointeuses_pages_need_login_and_admin(app, admin_session, client):
+    anon = app.test_client()
+    assert anon.get("/pointeuses").status_code in (302, 401, 403)
+    viewer = _role_session(app, admin_session, "v2@medicofi.fr", "viewer")
+    assert viewer.get("/pointeuses").status_code in (302, 403)
+    assert 'href="/pointeuses"' not in viewer.get("/", follow_redirects=True).get_data(as_text=True)

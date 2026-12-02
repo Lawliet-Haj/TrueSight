@@ -134,6 +134,17 @@ def _copy_device(p: Pointeuse, body: dict) -> None:
     p.user_count = _int(body.get("user_count"))
 
 
+def _keep_progress(p: Pointeuse, body: dict) -> None:
+    """Synchro en échec qui a quand même envoyé des pointages (décision R6) : on garde
+    l'empreinte et le nombre de pointages lus. Sinon la tâche suivante redemande un
+    renvoi complet depuis la date de reprise, et un renvoi plus long qu'une réservation
+    ne finit jamais. Rien d'autre ne change (ni titulaire, ni succès, ni alertes)."""
+    sent = _int(body.get("sent"))
+    if sent is not None and sent > 0:
+        p.fingerprint = _text(body.get("fingerprint"), _TEXT_MAX)
+        p.record_count = _int(body.get("record_count"))
+
+
 def _on_success(p: Pointeuse, agent_id: uuid.UUID, body: dict, now: datetime) -> None:
     s = _pc_state(p.id, agent_id)
     s.last_ok_at = now
@@ -239,6 +250,8 @@ def handle_report(agent: Agent, job_id: uuid.UUID, body: dict,
     elif ok:
         _on_success(p, agent.id, body, now)
     else:
+        if not is_test:
+            _keep_progress(p, body)
         _on_failure(p, agent.id, kind, message, now)
     db.session.commit()
     return {"ok": True}, 200

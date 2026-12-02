@@ -578,6 +578,79 @@ def test_transient_errors_pause_five_minutes(app, duo, clock, kind):
         assert s.consecutive_unreachable == 0 and s.last_fail_kind == kind
 
 
+# Décision R6 : un échec de synchro qui a envoyé des pointages garde l'empreinte et le
+# nombre de pointages, sinon chaque tâche suivante reprend le renvoi complet depuis la
+# date de reprise et n'en voit jamais la fin.
+_PROGRESSION = {"fingerprint": "cd" * 32, "record_count": 70525, "serial": "AUTRE",
+                "device_name": "Autre", "firmware": "Ver 9", "record_capacity": 1,
+                "user_count": 1, "clock_offset_s": 99}
+
+
+def _avec_empreinte(app, duo):
+    with app.app_context():
+        p = duo.p()
+        p.fingerprint, p.record_count = "00" * 32, 70000
+        db.session.commit()
+
+
+def test_failed_sync_with_progress_keeps_fingerprint_and_count(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    _avec_empreinte(app, duo)
+    job = duo.job("A-PC")
+    assert job["previous_fingerprint"] == "00" * 32
+    t = clock.advance(seconds=200)
+    body = {**_err("pointeuse_erreur", "Délai de la tâche dépassé"), **_PROGRESSION, "sent": 1500}
+    assert duo.report("A-PC", job["job_id"], body).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.fingerprint == "cd" * 32 and p.record_count == 70525
+        # Rien d'autre : ni appareil, ni titulaire, ni succès, ni écart d'horloge.
+        assert (p.serial, p.device_name, p.firmware) == (None, None, None)
+        assert (p.record_capacity, p.user_count, p.last_clock_offset_s) == (None, None, None)
+        assert p.holder_agent_id is None and p.last_success_at is None
+        # Toutes les règles d'un échec s'appliquent toujours.
+        assert aware(p.next_due_at) == t and p.lease_until is None
+        assert aware(p.failing_since) == t and aware(p.last_failure_at) == t
+        s = duo.pc("A-PC")
+        assert aware(s.pause_until) == t + timedelta(minutes=5) and s.last_ok_at is None
+        assert s.last_fail_kind == "pointeuse_erreur"
+        tt = duo.tentative(job["job_id"])
+        assert (tt.status, tt.sent) == ("error", 1500)
+    # La tâche suivante part de la nouvelle empreinte : Odoo reprend à son last_seq.
+    clock.advance(seconds=10)
+    nxt = duo.job("B-PC")
+    assert nxt["previous_fingerprint"] == "cd" * 32 and nxt["previous_record_count"] == 70525
+
+
+@pytest.mark.parametrize("sent", [0, None, "abc", -3, "absent"])
+def test_failed_sync_without_progress_keeps_previous_fingerprint(app, duo, clock, sent):
+    _avec_empreinte(app, duo)
+    job = duo.job("A-PC")
+    body = {**_err("odoo_injoignable"), **_PROGRESSION}
+    if sent != "absent":
+        body["sent"] = sent
+    assert duo.report("A-PC", job["job_id"], body).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.fingerprint == "00" * 32 and p.record_count == 70000
+
+
+def test_failed_test_job_never_stores_fingerprint(app, duo, clock):
+    _avec_empreinte(app, duo)
+    with app.app_context():
+        duo.p().test_requested = True
+        db.session.commit()
+    job = duo.job("A-PC")
+    assert job["kind"] == "test"
+    body = {**_err("pointeuse_erreur"), **_PROGRESSION, "sent": 10}
+    assert duo.report("A-PC", job["job_id"], body).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.fingerprint == "00" * 32 and p.record_count == 70000
+
+
 def test_three_unreachable_without_success_is_off_network(app, duo, clock):
     from datetime import timedelta
     from app.pointeuse_scheduler import aware

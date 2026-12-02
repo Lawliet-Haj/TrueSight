@@ -1,6 +1,8 @@
 """Exécution d'une tâche de pointeuse : faux programme de lecture, faux Odoo, fausse horloge.
 
-Aucun réseau, aucune pointeuse réelle.
+Aucun réseau, aucune pointeuse réelle. L'horloge est MONOTONE (décision R11) : la tâche
+reçue à l'instant `recu` doit finir avant `recu + expires_in_s - 30 - 2` ; l'horloge
+murale du PC n'entre jamais en jeu.
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -15,26 +17,24 @@ from truesight_agent.pointeuse.tache import executer
 JETON = "jeton-odoo-ultra-secret"
 CLE = 918273
 NOMS = ["Rakotomalala Hery", "Randriamanana Voahangy"]
-T0 = datetime(2026, 12, 2, 9, 0, 0, tzinfo=timezone.utc)   # fin de réservation : 09:04:00
+RECU = 1000.0                       # horloge monotone à la réception de la tâche
+LIMITE = RECU + 240 - 30 - 2        # 1208.0 : fin de la réservation - 30 s - 2 s de transit
 CLES = {"ok", "error_kind", "message", "serial", "device_name", "firmware", "record_count",
         "user_count", "record_capacity", "fingerprint", "full_resend", "sent", "created",
         "already", "anomalies", "bad_clock", "clock_offset_s", "clock_set", "duration_s"}
 
 
 class Horloge:
-    def __init__(self, t=T0):
+    """Horloge monotone (secondes), avancée à la main."""
+
+    def __init__(self, t=RECU):
         self.t = t
 
     def __call__(self):
         return self.t
 
     def avancer(self, secondes):
-        self.t += timedelta(seconds=secondes)
-
-
-def monotone(*valeurs):
-    it = iter(valeurs)
-    return lambda: next(it)
+        self.t += secondes
 
 
 def tache_sync(**kw):
@@ -42,7 +42,7 @@ def tache_sync(**kw):
            "ip": "10.216.1.21", "port": 4370, "comm_key": CLE,
            "odoo_url": "https://odoo.exemple.fr", "odoo_token": JETON,
            "set_clock": False, "clock_threshold_s": 60, "deadline": "2026-12-02T09:04:00Z",
-           "previous_fingerprint": None, "previous_record_count": None}
+           "expires_in_s": 240, "previous_fingerprint": None, "previous_record_count": None}
     job.update(kw)
     return job
 
@@ -70,17 +70,17 @@ def lecture(records, **kw):
 
 
 class FauxLire:
-    def __init__(self, reponse=None, erreur=None):
+    def __init__(self, reponse=None, erreur=None, horloge=None, duree=0):
         self.reponse, self.erreur, self.demandes = reponse, erreur, []
+        self.horloge, self.duree = horloge, duree
 
     def __call__(self, request, timeout_s, run=None):
         self.demandes.append((request, timeout_s))
+        if self.horloge:
+            self.horloge.avancer(self.duree)
         if self.erreur:
             raise self.erreur
         return self.reponse
-
-
-LIMITE = datetime(2026, 12, 2, 9, 3, 30, tzinfo=timezone.utc)   # deadline - 30 s
 
 
 class FauxOdoo:
@@ -94,13 +94,17 @@ class FauxOdoo:
         self.erreur_au_lot, self.horloge = erreur_au_lot, horloge
         self.envois, self.fabrique_avec = [], []
         self.delais = []    # (appel, délai reçu, temps restant avant la limite à l'appel)
+        self.fermetures = 0
 
     def usine(self, url, token, **kw):
         self.fabrique_avec.append((url, token))
         return self
 
+    def close(self):
+        self.fermetures += 1
+
     def _noter(self, appel, timeout):
-        reste = (LIMITE - self.horloge()).total_seconds() if self.horloge else None
+        reste = (LIMITE - self.horloge()) if self.horloge else None
         self.delais.append((appel, timeout, reste))
 
     def hello(self, timeout=None):
@@ -121,18 +125,19 @@ class FauxOdoo:
                 "anomalies": 2, "bad_clock": 1, "duplicates": 0, "unknown_numbers": ["99"]}
 
 
-def lancer(job, lire, odoo=None, horloge=None, mono=None):
+def lancer(job, lire, odoo=None, horloge=None, recu=RECU):
     def usine_interdite(*a, **kw):
         raise AssertionError("Odoo ne doit pas être appelé")
-    return executer(job, now=horloge or Horloge(), lire=lire,
+    return executer(job, recu=recu, lire=lire,
                     odoo_factory=odoo.usine if odoo else usine_interdite,
-                    monotonic=mono or monotone(100.0, 102.5))
+                    monotonic=horloge or Horloge())
 
 
 def test_sync_job_happy_path():
     records = pointages(10)
-    lire, odoo = FauxLire(lecture(records)), FauxOdoo(last_seq=7)
-    rapport = lancer(tache_sync(), lire, odoo)
+    horloge = Horloge()
+    lire, odoo = FauxLire(lecture(records), horloge=horloge, duree=2.5), FauxOdoo(last_seq=7)
+    rapport = lancer(tache_sync(), lire, odoo, horloge=horloge)
 
     assert set(rapport) == CLES
     assert rapport["ok"] is True and rapport["error_kind"] is None and rapport["message"] is None
@@ -141,7 +146,7 @@ def test_sync_job_happy_path():
     assert demande == {"ip": "10.216.1.21", "port": 4370, "comm_key": CLE, "timeout_s": 10,
                        "mode": "lecture", "target_device_time": "2026-12-02 12:00:00",
                        "set_clock": False, "clock_threshold_s": 60}
-    assert delai == pytest.approx(210)          # 09:04:00 - 30 s - 09:00:00
+    assert delai == pytest.approx(208)          # 240 s - 30 s - 2 s de transit (R11)
     corps, = odoo.envois                        # last_seq repris : 8, 9, 10
     assert [p["seq"] for p in corps["punches"]] == [8, 9, 10]
     assert corps["serial"] == "CKXX123" and corps["device_time"] == "2026-12-02 12:00:05"
@@ -160,7 +165,7 @@ def test_sync_job_happy_path():
 
 
 def test_odoo_calls_bounded_by_time_left():
-    horloge = Horloge(datetime(2026, 12, 2, 9, 2, 50, tzinfo=timezone.utc))   # 40 s avant la limite
+    horloge = Horloge(LIMITE - 40)            # tâche reçue à RECU, commencée 40 s avant la limite
     odoo = FauxOdoo(horloge=horloge, apres_sync=lambda: horloge.avancer(15))
     lire = FauxLire(lecture(pointages(1200)))
     rapport = lancer(tache_sync(), lire, odoo, horloge=horloge)
@@ -325,7 +330,7 @@ def test_test_job_identification_only():
 def test_deadline_reached_between_lots():
     horloge = Horloge()
     records = pointages(1200)
-    odoo = FauxOdoo(apres_sync=lambda: horloge.avancer(211))   # 09:03:31 après le 1er lot
+    odoo = FauxOdoo(apres_sync=lambda: horloge.avancer(211))   # limite dépassée après le 1er lot
     rapport = lancer(tache_sync(), FauxLire(lecture(records)), odoo, horloge=horloge)
     assert len(odoo.envois) == 1
     assert rapport["ok"] is False and rapport["error_kind"] == "pointeuse_erreur"
@@ -350,8 +355,7 @@ def test_odoo_error_after_some_lots_keeps_progress():
 
 def test_no_time_left_nothing_is_started():
     lire, odoo = FauxLire(lecture(pointages(3))), FauxOdoo()
-    rapport = lancer(tache_sync(), lire, odoo,
-                     horloge=Horloge(datetime(2026, 12, 2, 9, 3, 31, tzinfo=timezone.utc)))
+    rapport = lancer(tache_sync(), lire, odoo, horloge=Horloge(LIMITE + 1))
     assert rapport["ok"] is False and rapport["error_kind"] == "pointeuse_erreur"
     assert "délai" in rapport["message"].lower()
     assert lire.demandes == [] and odoo.fabrique_avec == []
@@ -360,3 +364,67 @@ def test_no_time_left_nothing_is_started():
 def test_unknown_kind_reported():
     rapport = lancer(tache_sync(kind="effacer"), FauxLire(lecture([])))
     assert rapport["ok"] is False and rapport["error_kind"] == "pointeuse_erreur"
+
+
+# --- Décision R11 : seule l'horloge monotone du PC borne la tâche -----------------
+@pytest.mark.parametrize("deadline", ["2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z",
+                                      "pas une date", None])
+def test_pc_wall_clock_never_used(deadline):
+    # L'heure du PC peut avoir des heures d'écart : seule la durée compte.
+    lire, odoo = FauxLire(lecture(pointages(3))), FauxOdoo(last_seq=0)
+    rapport = lancer(tache_sync(deadline=deadline), lire, odoo)
+    assert rapport["ok"] is True and rapport["sent"] == 3
+    assert lire.demandes[0][1] == pytest.approx(208)
+
+
+def test_late_start_uses_reception_time():
+    # Tâche reçue à RECU, commencée bien plus tard (file d'attente) : « délai », rien lu.
+    lire, odoo = FauxLire(lecture(pointages(3))), FauxOdoo()
+    rapport = lancer(tache_sync(deadline="2099-01-01T00:00:00Z"), lire, odoo,
+                     horloge=Horloge(RECU + 209))
+    assert rapport["ok"] is False and "délai" in rapport["message"].lower()
+    assert lire.demandes == [] and odoo.fabrique_avec == []
+
+
+def test_reception_time_defaults_to_start():
+    horloge = Horloge(5000.0)
+    lire = FauxLire(lecture(pointages(2)))
+    rapport = executer(tache_sync(), lire=lire, odoo_factory=FauxOdoo(last_seq=2).usine,
+                       monotonic=horloge)
+    assert rapport["ok"] is True and lire.demandes[0][1] == pytest.approx(208)
+
+
+@pytest.mark.parametrize("duree", [None, "240", True, 0, -5, float("nan"), float("inf"),
+                                   "absent"])
+def test_job_without_valid_expires_in_s_is_refused(duree):
+    job = tache_sync()
+    if duree == "absent":
+        del job["expires_in_s"]
+    else:
+        job["expires_in_s"] = duree
+    lire, odoo = FauxLire(lecture(pointages(3))), FauxOdoo()
+    rapport = lancer(job, lire, odoo)
+    assert rapport["ok"] is False and rapport["error_kind"] == "pointeuse_erreur"
+    # Message propre à ce cas (et non celui du délai dépassé).
+    assert rapport["message"] == "Tâche sans durée de réservation lisible (expires_in_s)"
+    assert lire.demandes == [] and odoo.fabrique_avec == []
+
+
+# --- m2 : une session HTTP par tâche, fermée à la fin ----------------------------
+@pytest.mark.parametrize("cas", ["reussite", "hello", "sync", "lecture", "delai"])
+def test_odoo_client_closed_once_per_task(cas):
+    horloge = Horloge()
+    odoo = FauxOdoo(
+        erreur_hello=OdooErreur("odoo_injoignable", "x") if cas == "hello" else None,
+        erreur_sync=OdooErreur("odoo_refuse", "x") if cas == "sync" else None,
+        apres_sync=(lambda: horloge.avancer(211)) if cas == "delai" else None)
+    lire = FauxLire(erreur=LecteurErreur("pointeuse_erreur", "x") if cas == "lecture" else None,
+                    reponse=lecture(pointages(1200)))
+    rapport = lancer(tache_sync(), lire, odoo, horloge=horloge)
+    assert rapport["ok"] is (cas == "reussite")
+    assert odoo.fermetures == 1
+
+
+def test_test_job_creates_no_odoo_client():
+    rapport = lancer(tache_test(), FauxLire(lecture([])))     # usine Odoo interdite
+    assert rapport["ok"] is True

@@ -68,3 +68,46 @@ def test_lire_big_output_through_real_subprocess(tmp_path, monkeypatch):
     monkeypatch.setattr(lecteur, "helper_command", lambda: [sys.executable, str(script)])
     out = lire(REQ, 60)
     assert len(out["records"]) == 100_000
+
+
+# --- Sortie d'erreur du programme : journal LOCAL seulement ------------------------
+QUEUE = "x" * 1000 + "Traceback (most recent call last): cle 918273 FIN"
+
+
+@pytest.mark.parametrize("cas", ["code_non_nul", "json_illisible"])
+def test_stderr_tail_logged_locally_never_in_report(caplog, cas):
+    import logging
+
+    req = dict(REQ, comm_key=918273)
+    sortie = '{"users": [{"user_id": "1", "name": "Rakoto Hery"}]'   # noms : jamais journalisés
+    run = (_run_ns(returncode=3, stdout=sortie + "}", stderr=QUEUE) if cas == "code_non_nul"
+           else _run_ns(returncode=0, stdout=sortie, stderr=QUEUE))
+    with caplog.at_level(logging.INFO, logger="truesight.pointeuse"):
+        with pytest.raises(LecteurErreur) as e:
+            lire(req, 1, run=run)
+    journal = caplog.text
+    assert "FIN" in journal and "Traceback" in journal
+    assert "x" * 300 not in journal                  # les ~300 derniers caractères seulement
+    assert "918273" not in journal and "***" in journal
+    assert "Rakoto" not in journal                   # la sortie standard n'est jamais écrite
+    message = str(e.value)                           # part au serveur dans le compte rendu
+    assert "FIN" not in message and "Traceback" not in message and "918273" not in message
+
+
+def test_stderr_logging_without_comm_key_or_stderr(caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="truesight.pointeuse"):
+        with pytest.raises(LecteurErreur):
+            lire(dict(REQ, comm_key=0), 1, run=_run_ns(returncode=1, stdout="", stderr="ligne 10"))
+        with pytest.raises(LecteurErreur):
+            lire(REQ, 1, run=_run_ns(returncode=1, stdout="", stderr=None))
+    assert "ligne 10" in caplog.text
+
+
+def test_success_logs_nothing(caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="truesight.pointeuse"):
+        lire(REQ, 1, run=_run_ns(returncode=0, stdout='{"ok": true}', stderr="WRN: missing user data"))
+    assert caplog.text == ""

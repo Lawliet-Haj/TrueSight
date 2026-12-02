@@ -9,14 +9,19 @@ from datetime import datetime, timedelta
 FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
-def _classer(exc):
-    """Nature de l'erreur : injoignable / refusée (Comm Key) / autre."""
+def _classer(exc, connecte=False):
+    """Nature de l'erreur : refusée (Comm Key) / injoignable / autre.
+
+    Une erreur réseau n'est « injoignable » que si la connexion n'a jamais été établie.
+    Après `connect()`, une coupure ou un délai dépassé est une session coupée :
+    « pointeuse_erreur » (spec § 6.3, pause de 5 min au lieu de 15)."""
     from zk.exception import ZKErrorConnection, ZKErrorResponse, ZKNetworkError
 
-    if isinstance(exc, (ZKNetworkError, ZKErrorConnection, OSError, TimeoutError)):
-        return "pointeuse_injoignable"
     if isinstance(exc, ZKErrorResponse) and "unauthenticated" in str(exc).lower():
         return "pointeuse_refuse"
+    if not connecte and isinstance(
+            exc, (ZKNetworkError, ZKErrorConnection, OSError, TimeoutError)):
+        return "pointeuse_injoignable"
     return "pointeuse_erreur"
 
 
@@ -77,7 +82,7 @@ def run(request, zk_factory=None, monotonic=time.monotonic):
         out["device_time"] = heure.strftime(FORMAT)
         out["ok"] = True
     except Exception as exc:  # noqa: BLE001 - tout est rendu en JSON
-        out["error_kind"] = _classer(exc)
+        out["error_kind"] = _classer(exc, connecte)
         out["message"] = (str(exc) or type(exc).__name__)[:200]
     finally:
         if connecte:

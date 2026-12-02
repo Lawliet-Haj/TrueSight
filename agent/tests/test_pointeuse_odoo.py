@@ -126,3 +126,45 @@ def test_refusal_message_has_status_and_error_code():
         client(s).sync({})
     assert e.value.kind == "odoo_refuse"
     assert "409" in str(e.value) and "wrong_device" in str(e.value) and "Autre pointeuse" in str(e.value)
+
+
+# --- m2 : une session par client (donc par tâche), fermée par close() -------------
+def test_one_session_per_client_closed_once(monkeypatch):
+    from truesight_agent.pointeuse import odoo as module
+
+    creees = []
+
+    class S(Session):
+        def __init__(self):
+            super().__init__(Rep(200, {"ok": True}))
+            self.fermee = 0
+            creees.append(self)
+
+        def close(self):
+            self.fermee += 1
+
+    monkeypatch.setattr(module.requests, "Session", S)
+    c = OdooPointeuse("https://odoo.exemple.fr", TOKEN)
+    assert creees == []                     # rien avant le premier appel
+    c.hello()
+    c.sync({"a": 1})
+    c.hello()
+    assert len(creees) == 1 and len(creees[0].appels) == 3
+    c.close()
+    c.close()
+    assert creees[0].fermee == 1
+
+
+def test_close_without_call_and_injected_session_left_open(monkeypatch):
+    from truesight_agent.pointeuse import odoo as module
+
+    monkeypatch.setattr(module.requests, "Session",
+                        lambda: (_ for _ in ()).throw(AssertionError("session inutile")))
+    OdooPointeuse("https://odoo.exemple.fr", TOKEN).close()
+    s = Session(Rep(200, {"ok": True}))
+    s.fermee = 0
+    s.close = lambda: setattr(s, "fermee", s.fermee + 1)
+    c = client(s)
+    c.hello()
+    c.close()
+    assert s.fermee == 0                    # la session fournie appartient à l'appelant

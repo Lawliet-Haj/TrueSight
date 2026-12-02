@@ -17,12 +17,21 @@ from truesight_agent.client import ApiClient, ApiResult, AuthError
 from truesight_agent.pointeuse.worker import PointeuseWorker
 
 AGENT = Path(__file__).resolve().parent.parent
-T_OK = datetime(2026, 12, 2, 9, 3, 0, tzinfo=timezone.utc)
-T_TROP_TARD = datetime(2026, 12, 2, 9, 3, 31, tzinfo=timezone.utc)
 
 
-def tache(job_id, deadline="2026-12-02T09:04:00Z"):
-    return {"job_id": job_id, "kind": "sync", "name": "Tana", "deadline": deadline}
+class Mono:
+    """Horloge monotone du PC (décision R11), avancée à la main."""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def tache(job_id, deadline="2026-12-02T09:04:00Z", expires_in_s=240):
+    return {"job_id": job_id, "kind": "sync", "name": "Tana", "deadline": deadline,
+            "expires_in_s": expires_in_s}
 
 
 class FauxClient:
@@ -40,10 +49,11 @@ class FauxClient:
 
 class FauxExecuter:
     def __init__(self, erreur_pour=()):
-        self.vus, self.erreur_pour = [], set(erreur_pour)
+        self.vus, self.erreur_pour, self.recus = [], set(erreur_pour), []
 
-    def __call__(self, job):
+    def __call__(self, job, recu=None):
         self.vus.append(job["job_id"])
+        self.recus.append(recu)
         if job["job_id"] in self.erreur_pour:
             raise RuntimeError("boum")
         return {"ok": True, "error_kind": None, "message": None, "sent": 3}
@@ -64,7 +74,7 @@ def faire_tourner(worker, client, attendus):
 
 def test_worker_skips_duplicate_job_ids():
     client, executer = FauxClient(), FauxExecuter()
-    worker = PointeuseWorker(client, executer=executer, now=lambda: T_OK)
+    worker = PointeuseWorker(client, executer=executer, monotonic=Mono())
     worker.submit([tache("j-1"), tache("j-1")])
     worker.submit([tache("j-1"), tache("j-2")])
     worker.submit([])
@@ -75,9 +85,11 @@ def test_worker_skips_duplicate_job_ids():
 
 
 def test_worker_expired_job_reported_without_reading():
-    client, executer = FauxClient(), FauxExecuter()
-    worker = PointeuseWorker(client, executer=executer, now=lambda: T_TROP_TARD)
-    worker.submit([tache("j-1")])
+    # Reçue à 1000, prise en main à 1209 (file d'attente) : 240 - 30 - 2 = 208 s dépassées.
+    client, executer, mono = FauxClient(), FauxExecuter(), Mono(1000.0)
+    worker = PointeuseWorker(client, executer=executer, monotonic=mono)
+    worker.submit([tache("j-1", deadline="2099-01-01T00:00:00Z")])
+    mono.t = 1209.0
     faire_tourner(worker, client, 1)
     assert executer.vus == []
     (job_id, rapport), = client.rapports
@@ -87,11 +99,26 @@ def test_worker_expired_job_reported_without_reading():
     assert rapport["sent"] is None
 
 
+def test_worker_ignores_pc_wall_clock():
+    # Horloge du PC fausse de plusieurs heures (ou date illisible) : la réservation est
+    # jugée par la durée écoulée depuis la réception, jamais par « deadline ».
+    client, executer, mono = FauxClient(), FauxExecuter(), Mono(50.0)
+    worker = PointeuseWorker(client, executer=executer, monotonic=mono)
+    worker.submit([tache("j-1", deadline="2000-01-01T00:00:00Z"),
+                   tache("j-2", deadline="pas une date")])
+    mono.t = 50.0 + 207
+    faire_tourner(worker, client, 2)
+    assert executer.vus == ["j-1", "j-2"]
+    assert executer.recus == [50.0, 50.0]          # instant de réception transmis
+    assert all(r["ok"] for _, r in client.rapports)
+
+
 def test_worker_never_lets_an_error_escape():
     client = FauxClient(erreurs=[AuthError("HTTP 401"), RuntimeError("réseau")])
     executer = FauxExecuter(erreur_pour={"j-1"})
-    worker = PointeuseWorker(client, executer=executer, now=lambda: T_OK)
-    worker.submit([tache("j-1"), tache("j-2"), tache("j-3"), tache("j-4", deadline="pas une date")])
+    worker = PointeuseWorker(client, executer=executer, monotonic=Mono())
+    worker.submit([tache("j-1"), tache("j-2"), tache("j-3"),
+                   tache("j-4", expires_in_s="pas un nombre")])
     worker.submit(None)
     worker.submit(["pas un dict", {"kind": "sync"}])
     faire_tourner(worker, client, 4)
@@ -141,6 +168,8 @@ def test_collect_local_ipv4_format(monkeypatch):
         "Sans masque": [Adr(socket.AF_INET, "192.168.1.5", None, None, None)],
     }
     monkeypatch.setattr(collectors.psutil, "net_if_addrs", lambda: cartes)
+    monkeypatch.setattr(collectors.psutil, "net_if_stats",
+                        lambda: {nom: SimpleNamespace(isup=True) for nom in cartes})
     assert collectors.collect_local_ipv4() == ["10.216.1.129/24"]
 
     cartes["VPN"] = [Adr(socket.AF_INET, "10.8.0.2", "255.255.255.252", None, None),
@@ -148,11 +177,41 @@ def test_collect_local_ipv4_format(monkeypatch):
     assert collectors.collect_local_ipv4() == ["9.9.9.9/16", "10.8.0.2/30", "10.216.1.129/24"]
 
 
+def test_collect_local_ipv4_skips_down_cards_and_unspecified(monkeypatch):
+    cartes = {
+        "Ethernet": [Adr(socket.AF_INET, "10.216.1.129", "255.255.255.0", None, None)],
+        "Wi-Fi coupé": [Adr(socket.AF_INET, "192.168.1.5", "255.255.255.0", None, None)],
+        "Sans adresse": [Adr(socket.AF_INET, "0.0.0.0", "255.0.0.0", None, None)],
+        "Inconnue": [Adr(socket.AF_INET, "172.16.0.5", "255.255.0.0", None, None)],
+    }
+    etats = {"Ethernet": SimpleNamespace(isup=True), "Wi-Fi coupé": SimpleNamespace(isup=False),
+             "Sans adresse": SimpleNamespace(isup=True)}    # « Inconnue » : état absent, gardée
+    monkeypatch.setattr(collectors.psutil, "net_if_addrs", lambda: cartes)
+    monkeypatch.setattr(collectors.psutil, "net_if_stats", lambda: etats)
+    assert collectors.collect_local_ipv4() == ["10.216.1.129/24", "172.16.0.5/16"]
+
+    def panne():
+        raise OSError("états illisibles")
+    monkeypatch.setattr(collectors.psutil, "net_if_stats", panne)   # on garde tout, sauf 0.0.0.0
+    assert collectors.collect_local_ipv4() == ["10.216.1.129/24", "172.16.0.5/16",
+                                               "192.168.1.5/24"]
+
+
 def test_collect_local_ipv4_never_raises(monkeypatch):
     def panne():
         raise OSError("plus de carte")
     monkeypatch.setattr(collectors.psutil, "net_if_addrs", panne)
     assert collectors.collect_local_ipv4() == []
+
+
+def test_build_script_requires_pyzk_09_before_building():
+    # pyzk figée à 0.9 (spec § 6.2) : une autre version ne doit jamais partir dans le paquet.
+    script = (AGENT / "build.ps1").read_text(encoding="utf-8")
+    debut = script.index("importlib.metadata")
+    bloc = script[debut:script.index("exit 1", debut) + len("exit 1")]
+    assert "version('pyzk')" in bloc and '-ne "0.9"' in bloc and "$LASTEXITCODE" in bloc
+    assert bloc.isascii()                                # lu aussi par Windows PowerShell 5.1
+    assert debut < script.index("python -m PyInstaller")  # avant toute construction
 
 
 def test_update_script_stops_pointeuse_helper():

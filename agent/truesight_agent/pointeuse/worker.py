@@ -4,12 +4,17 @@ envoie le compte rendu au serveur TrueSight.
 Rien ne remonte de ce fil : une panne ici n'arrête jamais le battement ni l'agent. Le
 journal ne porte ni jeton, ni Comm Key, ni nom, ni pointage (seulement le type d'une
 exception inattendue).
+
+Durée (décision R11) : l'instant de réception de chaque tâche est noté sur l'horloge
+MONOTONE du PC ; la tâche doit finir avant réception + `expires_in_s` - 30 s - 2 s. Une
+tâche restée trop longtemps en file (derrière une autre) part en « délai » sans lecture.
+L'horloge murale du PC n'est jamais consultée.
 """
 import logging
 import queue
 import threading
+import time
 from collections import OrderedDict
-from datetime import datetime, timezone
 
 from truesight_agent.pointeuse import tache
 
@@ -19,18 +24,19 @@ _IDS_RETENUS = 500   # identifiants de tâches déjà reçues gardés pour le d�
 
 
 class PointeuseWorker:
-    def __init__(self, client, executer=tache.executer,
-                 now=lambda: datetime.now(timezone.utc)):
+    def __init__(self, client, executer=tache.executer, monotonic=time.monotonic):
         self._client = client
         self._executer = executer
-        self._now = now
+        self._monotonic = monotonic
         self._file: queue.Queue = queue.Queue()
         self._vus: OrderedDict = OrderedDict()
         self._verrou = threading.Lock()
 
     def submit(self, jobs) -> None:
-        """Met en file les tâches reçues ; un `job_id` déjà reçu est ignoré. Ne lève pas."""
+        """Met en file les tâches reçues avec l'instant de réception ; un `job_id` déjà
+        reçu est ignoré. Ne lève pas."""
         try:
+            recu = self._monotonic()
             for job in jobs or []:
                 if not isinstance(job, dict) or not job.get("job_id"):
                     continue
@@ -41,7 +47,7 @@ class PointeuseWorker:
                     self._vus[job_id] = True
                     while len(self._vus) > _IDS_RETENUS:
                         self._vus.popitem(last=False)
-                self._file.put(job)
+                self._file.put((job, recu))
         except Exception as exc:  # noqa: BLE001 - jamais bloquant pour le battement
             _logger.error("Tâches de pointeuse non prises en compte (%s).", type(exc).__name__)
 
@@ -49,22 +55,28 @@ class PointeuseWorker:
         """Boucle du fil : une tâche à la fois, jusqu'à l'arrêt de l'agent."""
         while not stop_event.is_set():
             try:
-                job = self._file.get(timeout=1.0)
+                job, recu = self._file.get(timeout=1.0)
             except queue.Empty:
                 continue
             try:
-                self._traiter(job)
+                self._traiter(job, recu)
             except Exception as exc:  # noqa: BLE001 - filet ultime
                 _logger.error("Tâche de pointeuse : erreur inattendue (%s).", type(exc).__name__)
 
-    def _traiter(self, job: dict) -> None:
+    def _rapport(self, job: dict, recu: float) -> dict:
+        try:
+            limite = tache.limite_monotone(job, recu)
+        except ValueError:
+            return tache.compte_rendu(False, "pointeuse_erreur", tache.MESSAGE_SANS_DUREE)
+        if self._monotonic() >= limite:
+            # Réservation presque finie avant même de commencer : on ne lit pas.
+            return tache.compte_rendu(False, "pointeuse_erreur", tache.MESSAGE_DELAI)
+        return self._executer(job, recu)
+
+    def _traiter(self, job: dict, recu: float) -> None:
         job_id = str(job["job_id"])
         try:
-            if self._now() >= tache.fin_de_tache(job):
-                # Réservation presque finie avant même de commencer : on ne lit pas.
-                rapport = tache.compte_rendu(False, "pointeuse_erreur", tache.MESSAGE_DELAI)
-            else:
-                rapport = self._executer(job)
+            rapport = self._rapport(job, recu)
         except Exception as exc:  # noqa: BLE001 - un compte rendu part quoi qu'il arrive
             rapport = tache.compte_rendu(
                 False, "pointeuse_erreur",

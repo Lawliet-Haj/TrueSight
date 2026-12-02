@@ -2,8 +2,13 @@
 
 Ce module ne l'importe jamais : il le lance en sous-processus. La demande (dont la
 Comm Key) passe par l'entrée standard, jamais par la ligne de commande.
+
+Quand le programme s'arrête en erreur ou rend une sortie illisible, la fin de sa sortie
+d'ERREUR va dans le journal local de l'agent pour le diagnostic, jamais dans le compte
+rendu envoyé au serveur. Sa sortie standard (noms, pointages) n'est jamais journalisée.
 """
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -11,6 +16,9 @@ import sys
 from truesight_agent.config import is_frozen
 
 CREATE_NO_WINDOW = 0x08000000
+FIN_STDERR = 300     # caractères de la fin de la sortie d'erreur gardés dans le journal
+
+_logger = logging.getLogger("truesight.pointeuse")
 
 
 class LecteurErreur(Exception):
@@ -37,12 +45,32 @@ def lire(request: dict, timeout_s: float, run=subprocess.run) -> dict:
     except OSError:
         raise LecteurErreur("pointeuse_erreur", "Programme de lecture introuvable") from None
     if res.returncode != 0:
+        _journaliser_stderr(res, request, "arrêt avec le code %s" % res.returncode)
         raise LecteurErreur("pointeuse_erreur",
                             "Le programme de lecture s'est arrêté (code %s)" % res.returncode)
     try:
         data = json.loads(res.stdout)
-    except ValueError:
-        raise LecteurErreur("pointeuse_erreur", "Réponse du programme de lecture illisible") from None
+    except (TypeError, ValueError):
+        data = None
     if not isinstance(data, dict):
+        _journaliser_stderr(res, request, "sortie illisible")
         raise LecteurErreur("pointeuse_erreur", "Réponse du programme de lecture illisible")
     return data
+
+
+def _journaliser_stderr(res, request, motif: str) -> None:
+    """Fin de la sortie d'erreur du programme, dans le journal LOCAL seulement.
+
+    Le programme n'écrit jamais la Comm Key (pyzk sans mode bavard, demande lue sur
+    l'entrée standard) ; elle est masquée ici par précaution, avant de couper la fin."""
+    try:
+        texte = getattr(res, "stderr", None)
+        texte = texte[-10000:] if isinstance(texte, str) else ""
+        cle = request.get("comm_key") if isinstance(request, dict) else None
+        if cle not in (None, "", 0, "0"):
+            texte = texte.replace(str(cle), "***")
+        fin = texte[-FIN_STDERR:].strip()
+        _logger.warning("Programme de lecture des pointeuses : %s ; fin de sa sortie "
+                        "d'erreur : %r", motif, fin or "(vide)")
+    except Exception:  # noqa: BLE001 - le diagnostic ne casse jamais la tâche
+        pass

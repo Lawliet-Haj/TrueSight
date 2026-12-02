@@ -18,14 +18,31 @@ class OdooErreur(Exception):
 
 
 class OdooPointeuse:
+    """Un client par tâche : une seule session HTTP pour tous ses appels (connexion TLS
+    réutilisée), fermée par `close()` à la fin de la tâche."""
+
     def __init__(self, url: str, token: str, timeout: float = 60, session=None):
         self._url = (url or "").rstrip("/")
         self._token = token
         self._timeout = timeout
-        self._session = session
+        self._session = session      # fournie par l'appelant : jamais fermée ici
+        self._propre = None          # créée par ce client au premier appel
 
     def __repr__(self):
         return "OdooPointeuse(url=%r)" % self._url
+
+    def close(self) -> None:
+        """Ferme la session créée par ce client (sans effet si aucune ou déjà fermée)."""
+        propre, self._propre = self._propre, None
+        if propre is not None:
+            propre.close()
+
+    def _session_http(self):
+        if self._session is not None:
+            return self._session
+        if self._propre is None:
+            self._propre = requests.Session()
+        return self._propre
 
     def hello(self, timeout: float | None = None) -> dict:
         return self._appeler("GET", "/hello", timeout=timeout)
@@ -37,7 +54,7 @@ class OdooPointeuse:
         """`timeout` (secondes) : délai de CET appel ; sinon celui du client."""
         if not self._url.startswith("https://"):
             raise OdooErreur("odoo_refuse", "L'adresse d'Odoo doit commencer par https://")
-        session = self._session or requests.Session()
+        session = self._session_http()
         kw = {
             "headers": {"Authorization": "Bearer " + self._token,
                         "User-Agent": "TrueSight-Pointeuse/" + __version__},

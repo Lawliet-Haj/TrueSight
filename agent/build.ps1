@@ -52,6 +52,24 @@ if (-not $aPyInstaller) {
     python -m pip install -r requirements.txt
 }
 
+# 1bis. pyzk 0.9 exactement (version figee, spec pointeuses 6.2 : c'est elle qui a lu
+#       sans erreur les 70 000 pointages de la X628-C de Tana). Une autre version, ou
+#       pyzk absent, ne part jamais dans le paquet : arret avant toute construction.
+$pyzkVersion = ""
+$pyzkLu = $false
+try {
+    $pyzkVersion = "$(python -c "import importlib.metadata as m; print(m.version('pyzk'))" 2>$null)".Trim()
+    $pyzkLu = ($LASTEXITCODE -eq 0)
+} catch {
+    $pyzkLu = $false
+}
+if (-not $pyzkLu -or $pyzkVersion -ne "0.9") {
+    Write-Host "=== Build interrompu : pyzk 0.9 requis (trouve : '$pyzkVersion') ===" -ForegroundColor Red
+    Write-Host "    python -m pip install pyzk==0.9" -ForegroundColor Red
+    exit 1
+}
+Write-Host "pyzk $pyzkVersion (version figee)" -ForegroundColor Green
+
 # 2. Nettoie les artefacts d'un build précédent.
 Write-Host "Nettoyage des builds précédents..." -ForegroundColor Yellow
 foreach ($dir in @("build", "dist", "__pycache__")) {

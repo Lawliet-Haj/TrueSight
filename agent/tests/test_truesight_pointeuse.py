@@ -9,7 +9,7 @@ from types import SimpleNamespace
 RACINE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, RACINE)
 
-from zk.exception import ZKErrorResponse, ZKNetworkError  # noqa: E402
+from zk.exception import ZKErrorConnection, ZKErrorResponse, ZKNetworkError  # noqa: E402
 
 from truesight_pointeuse import __main__ as prog  # noqa: E402
 from truesight_pointeuse.lecture import run  # noqa: E402
@@ -219,3 +219,22 @@ def test_non_ascii_names_roundtrip_in_ascii_output(monkeypatch):
     assert code == 0
     texte.encode("ascii")  # pur ASCII : insensible à la page de code
     assert json.loads(texte)["users"][0]["name"] == "\u738b\u00e9"
+
+
+def test_network_error_after_connection_is_a_session_error():
+    # Spec § 6.3 : une session coupée est une « pointeuse_erreur » (pause de 5 min) ;
+    # seule une connexion impossible est « pointeuse_injoignable ».
+    import socket
+
+    apres = (ZKNetworkError("timed out"), OSError("reset"), socket.timeout("timed out"),
+             TimeoutError(), ZKErrorConnection("instance are not connected."))
+    for exc in apres:
+        out = run(REQ, zk_factory=factory(read_exc=exc), monotonic=fixe())
+        assert out["error_kind"] == "pointeuse_erreur", exc
+    for exc in (ZKNetworkError("timed out"), OSError("net"), socket.timeout("t"),
+                TimeoutError(), ZKErrorConnection("x")):
+        out = run(REQ, zk_factory=factory(connect_exc=exc), monotonic=fixe())
+        assert out["error_kind"] == "pointeuse_injoignable", exc
+    out = run(REQ, zk_factory=factory(read_exc=ZKErrorResponse("Unauthenticated")),
+              monotonic=fixe())
+    assert out["error_kind"] == "pointeuse_refuse"

@@ -440,12 +440,16 @@ def heartbeat(agent_id):
     }
     # Tâches de lecture de pointeuse : clé présente seulement si non vide.
     # Isolé : une panne du planificateur ne doit jamais casser le battement.
-    try:
-        pointeuse_jobs = jobs_for_agent(agent, utcnow())
-    except Exception:  # noqa: BLE001
-        db.session.rollback()
-        current_app.logger.exception("pointeuses : remise des tâches impossible")
-        pointeuse_jobs = []
+    # Aucune tâche quand l'agent va se mettre à jour : la bascule l'arrêterait en
+    # pleine lecture ; le candidat suivant (ou lui, à jour) la prendra.
+    pointeuse_jobs = []
+    if agent_update is None:
+        try:
+            pointeuse_jobs = jobs_for_agent(agent, utcnow())
+        except Exception:  # noqa: BLE001
+            db.session.rollback()
+            current_app.logger.exception("pointeuses : remise des tâches impossible")
+            pointeuse_jobs = []
     if pointeuse_jobs:
         body["pointeuse_jobs"] = pointeuse_jobs
     return jsonify(body), 200
@@ -508,7 +512,9 @@ def _agent_update_for(agent: Agent) -> dict | None:
 
 def _clean_local_ipv4(raw):
     """Adresses IPv4 valides (forme normalisée, 16 au plus) ; None si la clé est absente
-    ou n'est pas une liste. Les chaînes invalides ou IPv6 sont ignorées en silence."""
+    ou n'est pas une liste. Les chaînes invalides ou IPv6 sont ignorées en silence, ainsi
+    que 0.0.0.0 et les réseaux plus larges qu'un /8 : ils feraient d'un PC le candidat de
+    pointeuses qui ne sont pas sur son réseau."""
     if not isinstance(raw, list):
         return None
     out = []
@@ -519,7 +525,7 @@ def _clean_local_ipv4(raw):
             iface = ipaddress.ip_interface(item.strip())
         except ValueError:
             continue
-        if iface.version != 4:
+        if iface.version != 4 or iface.ip.is_unspecified or iface.network.prefixlen < 8:
             continue
         out.append(str(iface))
         if len(out) >= 16:

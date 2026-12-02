@@ -43,6 +43,9 @@ MEMORY_ALERT_RATIO = 0.90
 # Erreurs de réglage : pointeuse bloquée jusqu'à « Remettre en route ».
 BLOCKING_KINDS = {"pointeuse_refuse", "odoo_refuse"}
 TENTATIVES_RETENTION_DAYS = 30
+# « À jour » : synchro réussie depuis moins d'un intervalle + une réservation + 60 s
+# (décision R9). Au-delà, « en retard », sans alerte.
+UP_TO_DATE_GRACE_SECONDS = 60
 
 # Natures d'échec qu'un PC peut rendre ; toute autre valeur vaut pointeuse_erreur
 # (``no_report`` est réservé au serveur).
@@ -167,6 +170,18 @@ def _on_success(p: Pointeuse, agent_id: uuid.UUID, body: dict, now: datetime) ->
         clear_alert(p, "memoire")
 
 
+def _on_test_failure(p: Pointeuse, agent_id: uuid.UUID | None, kind: str,
+                     now: datetime) -> None:
+    """Test de lecture raté (décision R10 b) : on note seulement le dernier échec du PC.
+
+    Ni pause, ni compteur « hors réseau », ni période d'échec, ni blocage, ni alerte,
+    ni prochaine synchro déplacée : le résultat se lit sur la page (tentatives)."""
+    if agent_id is not None:
+        s = _pc_state(p.id, agent_id)
+        s.last_fail_at = now
+        s.last_fail_kind = kind
+
+
 def _on_failure(p: Pointeuse, agent_id: uuid.UUID | None, kind: str,
                 message: str | None, now: datetime) -> None:
     """Échec d'une tentative (compte rendu en erreur, ou aucun compte rendu)."""
@@ -249,9 +264,10 @@ def handle_report(agent: Agent, job_id: uuid.UUID, body: dict,
         _copy_device(p, body)  # ni titulaire, ni prochaine synchro
     elif ok:
         _on_success(p, agent.id, body, now)
+    elif is_test:
+        _on_test_failure(p, agent.id, kind, now)
     else:
-        if not is_test:
-            _keep_progress(p, body)
+        _keep_progress(p, body)
         _on_failure(p, agent.id, kind, message, now)
     db.session.commit()
     return {"ok": True}, 200
@@ -271,6 +287,8 @@ def expire_leases(now: datetime) -> int:
     )
     count = 0
     for pid, job_id, agent_id in expired:
+        kind = (db.session.query(PointeuseTentative.kind)
+                .filter(PointeuseTentative.id == job_id).scalar())
         closed = db.session.execute(
             update(PointeuseTentative)
             .where(PointeuseTentative.id == job_id, PointeuseTentative.status == "running")
@@ -282,7 +300,11 @@ def expire_leases(now: datetime) -> int:
             .values(lease_agent_id=None, lease_until=None, lease_job_id=None)
         ).rowcount
         if closed == 1:  # sinon un compte rendu l'a déjà close : rien à reprocher au PC
-            _on_failure(db.session.get(Pointeuse, pid), agent_id, "no_report", None, now)
+            p = db.session.get(Pointeuse, pid)
+            if kind == "test":  # un test sans compte rendu n'aggrave rien (R10 b)
+                _on_test_failure(p, agent_id, "no_report", now)
+            else:
+                _on_failure(p, agent_id, "no_report", None, now)
         db.session.commit()
     return count
 
@@ -302,7 +324,10 @@ def refresh_waiting(now: datetime) -> None:
 
 
 def state_of(p: Pointeuse, now: datetime) -> str:
-    """État affiché : inactive, bloquee, echec, attente ou a_jour (dans cet ordre)."""
+    """État affiché, dans cet ordre : inactive, bloquee, echec, attente, puis a_jour
+    seulement si la dernière synchro réussie est récente (décision R9), sinon
+    en_retard (jamais synchronisée, clé de chiffrement absente, interrupteur coupé,
+    planificateur en panne…). « En retard » n'alerte jamais : personne n'a échoué."""
     if not p.active:
         return "inactive"
     if p.blocked:
@@ -311,7 +336,24 @@ def state_of(p: Pointeuse, now: datetime) -> str:
         return "echec"
     if p.waiting_since is not None:
         return "attente"
-    return "a_jour"
+    last = aware(p.last_success_at)
+    interval = p.interval_min if p.interval_min is not None else 5
+    window = interval * 60 + LEASE_SECONDS + UP_TO_DATE_GRACE_SECONDS
+    if last is not None and (now - last).total_seconds() <= window:
+        return "a_jour"
+    return "en_retard"
+
+
+def reset_pauses(pointeuse_id: uuid.UUID) -> None:
+    """Lève la pause et remet à zéro le compteur « hors réseau » de tous les PC de la
+    pointeuse (décision R10 a) : réglage de connexion changé, « Synchroniser
+    maintenant », « Remettre en route ». Pointeuse d'abord, état des PC ensuite."""
+    db.session.execute(
+        update(PointeusePc)
+        .where(PointeusePc.pointeuse_id == pointeuse_id)
+        .values(pause_until=None, consecutive_unreachable=0)
+        .execution_options(synchronize_session=False)
+    )
 
 
 def purge_tentatives(now: datetime) -> int:
@@ -394,12 +436,24 @@ def off_network_online(p: Pointeuse, now: datetime) -> list[Agent]:
     return [a for a in _online_agents(p, now) if not _on_network(a, p.ip)]
 
 
+def _can_sync(p: Pointeuse) -> bool:
+    """Une synchro demande un jeton ET une adresse Odoo (décision R8)."""
+    return bool(p.odoo_token_enc and p.odoo_url)
+
+
 def is_due(p: Pointeuse, now: datetime) -> bool:
+    """Tâche à remettre (décision R8). Un test demandé passe avant tout, même sur une
+    pointeuse inactive, bloquée ou sans jeton : il sert justement à la vérifier avant
+    la mise en service. Seule une réservation en cours l'attend."""
+    if p.lease_until is not None:
+        return False
+    if p.test_requested:
+        return True
     return bool(
         p.active
         and not p.blocked
-        and p.lease_until is None
-        and (p.test_requested or p.next_due_at is None or aware(p.next_due_at) <= now)
+        and _can_sync(p)
+        and (p.next_due_at is None or aware(p.next_due_at) <= now)
     )
 
 
@@ -418,65 +472,88 @@ def _comm_key(p: Pointeuse) -> int:
 
 
 def jobs_for_agent(agent: Agent, now: datetime) -> list[dict]:
-    """Tâches à remettre à ce PC (réservation prise pour chacune)."""
+    """Tâches à remettre à ce PC (réservation prise pour chacune).
+
+    Chaque pointeuse est traitée à part : une erreur sur l'une est annulée et
+    journalisée, et les tâches déjà réservées et validées pour les autres sont
+    rendues quand même (sinon le PC ne les recevrait jamais et leur réservation
+    finirait en « sans compte rendu »)."""
     expire_leases(now)
     if not current_app.config.get("POINTEUSES_ENABLED"):
         return []
     if agent.site_id is None:
         return []
     jobs: list[dict] = []
-    pointeuses = db.session.query(Pointeuse).filter(Pointeuse.site_id == agent.site_id).all()
-    for p in pointeuses:
-        if not is_due(p, now):
-            continue
-        cands = candidates(p, now)
-        if not cands or cands[0].id != agent.id:
-            continue
-        is_test = bool(p.test_requested)
-        # Secrets lus AVANT la réservation : illisibles = on passe, rien n'est pris.
+    ids = [pid for (pid,) in (
+        db.session.query(Pointeuse.id)
+        .filter(Pointeuse.site_id == agent.site_id)
+        .order_by(Pointeuse.name, Pointeuse.id).all())]
+    for pid in ids:
         try:
-            comm_key = _comm_key(p)
-            odoo_token = (
-                decrypt_secret(p.odoo_token_enc)
-                if (not is_test and p.odoo_token_enc) else None
-            )
-        except SecretKeyMissing:
-            current_app.logger.warning(
-                "pointeuse %s : secrets illisibles, tâche non remise", p.id)
-            continue
-        job_id = uuid.uuid4()
-        until = now + timedelta(seconds=LEASE_SECONDS)
-        res = db.session.execute(
-            update(Pointeuse)
-            .where(Pointeuse.id == p.id, Pointeuse.lease_until.is_(None))
-            .values(lease_agent_id=agent.id, lease_until=until, lease_job_id=job_id,
-                    waiting_since=None, test_requested=False)
-        )
-        if res.rowcount != 1:
+            job = _claim(agent, db.session.get(Pointeuse, pid), now)
+        except Exception:  # noqa: BLE001 - une pointeuse ne doit pas priver les autres
             db.session.rollback()
+            current_app.logger.exception(
+                "pointeuse %s : remise de la tâche impossible", pid)
             continue
-        kind = "test" if is_test else "sync"
-        db.session.add(PointeuseTentative(
-            id=job_id, pointeuse_id=p.id, agent_id=agent.id, kind=kind,
-            status="running", started_at=now,
-        ))
-        db.session.commit()
-        job = {
-            "job_id": str(job_id),
-            "kind": kind,
-            "pointeuse_id": str(p.id),
-            "name": p.name,
-            "ip": p.ip,
-            "port": p.port,
-            "comm_key": comm_key,
-            "set_clock": bool(p.set_clock),
-            "clock_threshold_s": p.clock_threshold_s,
-            "deadline": _iso_z(until),
-            "previous_fingerprint": p.fingerprint,
-            "previous_record_count": p.record_count,
-        }
-        if not is_test:
-            job["odoo_url"] = p.odoo_url
-            job["odoo_token"] = odoo_token
-        jobs.append(job)
+        if job is not None:
+            jobs.append(job)
     return jobs
+
+
+def _claim(agent: Agent, p: Pointeuse | None, now: datetime) -> dict | None:
+    """Réserve la pointeuse pour ce PC s'il en est le premier candidat ; rend la tâche."""
+    if p is None or not is_due(p, now):
+        return None
+    is_test = bool(p.test_requested)
+    if not is_test and not _can_sync(p):
+        return None  # jamais de synchro sans jeton ni adresse Odoo (R8)
+    cands = candidates(p, now)
+    if not cands or cands[0].id != agent.id:
+        return None
+    # Secrets lus AVANT la réservation : illisibles = on passe, rien n'est pris.
+    try:
+        comm_key = _comm_key(p)
+        odoo_token = None if is_test else decrypt_secret(p.odoo_token_enc)
+    except SecretKeyMissing:
+        current_app.logger.warning(
+            "pointeuse %s : secrets illisibles, tâche non remise", p.id)
+        return None
+    job_id = uuid.uuid4()
+    until = now + timedelta(seconds=LEASE_SECONDS)
+    res = db.session.execute(
+        update(Pointeuse)
+        .where(Pointeuse.id == p.id, Pointeuse.lease_until.is_(None))
+        .values(lease_agent_id=agent.id, lease_until=until, lease_job_id=job_id,
+                waiting_since=None, test_requested=False)
+    )
+    if res.rowcount != 1:
+        db.session.rollback()
+        return None
+    kind = "test" if is_test else "sync"
+    db.session.add(PointeuseTentative(
+        id=job_id, pointeuse_id=p.id, agent_id=agent.id, kind=kind,
+        status="running", started_at=now,
+    ))
+    db.session.commit()
+    job = {
+        "job_id": str(job_id),
+        "kind": kind,
+        "pointeuse_id": str(p.id),
+        "name": p.name,
+        "ip": p.ip,
+        "port": p.port,
+        "comm_key": comm_key,
+        "set_clock": bool(p.set_clock),
+        "clock_threshold_s": p.clock_threshold_s,
+        # Décision R11 : l'agent borne la tâche avec sa propre horloge monotone à
+        # partir de cette durée ; « deadline » reste là pour information.
+        "expires_in_s": int((until - now).total_seconds()),
+        "deadline": _iso_z(until),
+        "previous_fingerprint": p.fingerprint,
+        "previous_record_count": p.record_count,
+    }
+    if not is_test:
+        job["odoo_url"] = p.odoo_url
+        job["odoo_token"] = odoo_token
+    return job

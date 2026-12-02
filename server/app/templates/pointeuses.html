@@ -32,16 +32,19 @@
         <input type="text" id="pt-ip" class="input mono" placeholder="10.216.1.21" required>
       </div>
       <div class="field grow">
-        <label for="pt-url">Adresse Odoo (https://)</label>
-        <input type="text" id="pt-url" class="input mono" placeholder="https://…" required>
+        <label for="pt-url">Adresse Odoo (https://, facultative)</label>
+        <input type="text" id="pt-url" class="input mono" placeholder="https://…">
       </div>
       <div class="field">
-        <label for="pt-token">Jeton Odoo</label>
-        <input type="password" id="pt-token" class="input" autocomplete="new-password" required>
+        <label for="pt-token">Jeton Odoo (facultatif)</label>
+        <input type="password" id="pt-token" class="input" autocomplete="new-password">
       </div>
+      <div class="field"><label><input type="checkbox" id="pt-active"> Active</label></div>
       <button type="submit" class="btn go">Ajouter</button>
       <span class="form-msg" id="pt-msg"></span>
     </form>
+    <p class="sub" style="margin:10px 0 0">Ajoutez la pointeuse inactive, lancez « Tester la lecture » depuis sa fiche,
+      puis donnez-lui son jeton Odoo et activez-la. Sans jeton ni adresse Odoo, elle ne se synchronise jamais.</p>
   </div>
 </div>
 {% endif %}

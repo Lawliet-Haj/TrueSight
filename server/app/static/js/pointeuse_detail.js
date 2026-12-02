@@ -47,6 +47,11 @@
   function stateLabel(p) {
     switch (p.state) {
       case "a_jour": return '<span class="badge ok">À jour</span>';
+      case "en_retard":
+        // Pas d'alerte : personne n'a échoué, la synchro n'a simplement pas eu lieu.
+        return '<span class="badge warn">En retard · ' + (p.last_success_at
+          ? "dernière synchro réussie : " + esc(fmtDate(p.last_success_at))
+          : "jamais synchronisée") + "</span>";
       case "attente": return '<span class="badge warn">En attente d\'un PC depuis ' + esc(fmtDate(p.waiting_since)) + "</span>";
       case "echec": return '<span class="badge danger">En échec depuis ' + esc(fmtDate(p.failing_since)) + "</span>";
       case "bloquee": return '<span class="badge danger">Bloquée : réglage</span>';
@@ -67,11 +72,36 @@
     }
     var html = kv("État", stateLabel(p));
     if (p.state === "bloquee" && p.blocked_message) html += kv("Motif", esc(p.blocked_message));
+    if (!p.has_token || !p.odoo_url) {
+      html += kv("Synchro", '<span class="badge warn">' + esc(!p.has_token
+        ? "Aucun jeton Odoo : la pointeuse ne se synchronise pas"
+        : "Aucune adresse Odoo : la pointeuse ne se synchronise pas") + "</span>");
+    }
     html += kv("Dernière synchro réussie", esc(fmtDate(p.last_success_at)));
     html += kv("PC titulaire", esc(p.holder ? p.holder.hostname : "—"));
     html += kv("Écart d'horloge", esc(p.last_clock_offset_s === null || p.last_clock_offset_s === undefined ? "—" : p.last_clock_offset_s + " s"));
     html += kv("Pointages en mémoire", mem);
+    // Ce que la pointeuse a dit d'elle-même (test de lecture ou synchro).
+    html += kv("N° de série", esc(dash(p.serial)));
+    html += kv("Modèle", esc(dash(p.device_name)));
+    html += kv("Firmware", esc(dash(p.firmware)));
+    html += kv("Personnes", esc(dash(p.user_count)));
+    html += kv("Dernier test de lecture", lastTest(p.last_test));
     $("pd-state").innerHTML = html;
+  }
+
+  function dash(v) { return v === null || v === undefined || v === "" ? "—" : v; }
+
+  function lastTest(t) {
+    if (!t) return "—";
+    var res;
+    if (t.status === "running") res = '<span class="badge info">En cours</span>';
+    else if (t.status === "ok") res = '<span class="badge ok">Réussi</span>';
+    else res = '<span class="badge danger">' + esc(t.error_kind || t.status) + "</span>";
+    var html = res + " " + esc(fmtDate(t.finished_at || t.started_at));
+    if (t.hostname) html += " · " + esc(t.hostname);
+    if (t.message) html += '<div class="text-dim">' + esc(t.message) + "</div>";
+    return html;
   }
 
   var ROLE = { titulaire: "Titulaire", candidat: "Candidat", en_pause: "En pause" };
@@ -109,13 +139,14 @@
         "<td>" + esc(x.hostname || "—") + "</td>" +
         "<td>" + esc(KIND[x.kind] || x.kind || "—") + "</td>" +
         "<td>" + res + "</td>" +
+        '<td class="mono">' + esc(dash(x.record_count)) + "</td>" +
         '<td class="mono">' + esc(x.sent === null || x.sent === undefined ? "—" : x.sent) + "</td>" +
         '<td class="mono">' + esc(x.created === null || x.created === undefined ? "—" : x.created) + "</td>" +
         '<td class="mono">' + esc(x.already === null || x.already === undefined ? "—" : x.already) + "</td>" +
         '<td class="mono">' + esc(x.anomalies === null || x.anomalies === undefined ? "—" : x.anomalies) + "</td>" +
         '<td class="mono text-dim">' + esc(dur) + "</td>" +
         '<td class="text-dim">' + esc(x.message || "") + "</td></tr>";
-    }).join("") : '<tr><td colspan="10" class="empty-cell">Aucune tentative.</td></tr>';
+    }).join("") : '<tr><td colspan="11" class="empty-cell">Aucune tentative.</td></tr>';
   }
 
   function fillForm(p) {
@@ -130,6 +161,8 @@
     $("f-active").checked = !!p.active;
     $("f-comm").value = "";
     $("f-comm-state").textContent = p.has_comm_key ? "(définie)" : "(aucune)";
+    $("f-comm-clear").checked = false;
+    $("f-comm-clear-wrap").hidden = !p.has_comm_key;
     $("t-token").value = "";
     $("t-state").textContent = p.has_token ? "(défini)" : "(non défini)";
     fillSites(p.site && p.site.id);
@@ -219,22 +252,26 @@
         name: $("f-name").value,
         site_id: $("f-site").value,
         ip: $("f-ip").value,
-        odoo_url: $("f-url").value,
         set_clock: $("f-setclock").checked,
         active: $("f-active").checked,
       };
+      // Adresse Odoo vide : laissée telle quelle (jamais effacée par mégarde).
+      var url = $("f-url").value.trim();
+      if (url !== "") payload.odoo_url = url;
       [["port", "f-port"], ["interval_min", "f-interval"],
        ["clock_threshold_s", "f-clock"], ["alert_after_min", "f-alert"]].forEach(function (k) {
         var v = $(k[1]).value;
         if (v !== "") payload[k[0]] = Number(v);
       });
       var comm = $("f-comm").value;
-      if (comm.trim() !== "") payload.comm_key = comm.trim(); // vide = inchangée
+      if ($("f-comm-clear").checked) payload.comm_key = "";       // retirée
+      else if (comm.trim() !== "") payload.comm_key = comm.trim(); // vide = inchangée
       try {
         var resp = await send("PATCH", base, payload);
         var data = await jsonOf(resp);
         if (!resp.ok) { setMsg(msg, data.error || ("Erreur " + resp.status), false); return; }
         $("f-comm").value = "";
+        $("f-comm-clear").checked = false;
         setMsg(msg, "Réglages enregistrés.", true);
         formFilled = false;
         load();

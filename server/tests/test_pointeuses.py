@@ -1223,7 +1223,9 @@ def test_state_of_priorities(app):
     assert state_of(mk(blocked=True, **both), now) == "bloquee"
     assert state_of(mk(**both), now) == "echec"
     assert state_of(mk(waiting_since=now), now) == "attente"
-    assert state_of(mk(), now) == "a_jour"
+    # R9 : « à jour » demande une synchro réussie récente ; jamais synchronisée = en retard.
+    assert state_of(mk(), now) == "en_retard"
+    assert state_of(mk(last_success_at=now), now) == "a_jour"
 
 
 def test_purge_tentatives_older_than_30_days(app):
@@ -1335,7 +1337,8 @@ def test_viewer_cannot_list_admin_can(app, admin_session):
     assert r.status_code == 200
     rows = r.get_json()["pointeuses"]
     assert len(rows) == 1 and rows[0]["site"]["name"] == "Tana"
-    assert rows[0]["state"] == "a_jour" and rows[0]["has_comm_key"] is False
+    # R9 : jamais synchronisée = « en retard » (et non plus « à jour »).
+    assert rows[0]["state"] == "en_retard" and rows[0]["has_comm_key"] is False
 
 
 def test_admin_cannot_create_superadmin_can(app, admin_session):
@@ -1613,3 +1616,433 @@ def test_hidden_attribute_is_effective_in_css():
     css = open(os.path.join(os.path.dirname(__file__), "..", "app", "static", "css",
                             "app.css"), encoding="utf-8").read()
     assert "[hidden]" in css and "display:none" in css.replace(" ", "")
+
+
+# ==========================================================================
+# Relecture finale (I1-I5, m1, m4, m9 ; décisions R8-R11)
+# ==========================================================================
+def _sans_jeton(app, site, **kw):
+    """Pointeuse enregistrée sans jeton Odoo (et sans adresse si demandé)."""
+    from app.models import Pointeuse
+
+    with app.app_context():
+        vals = {"name": "Nue", "site_id": site, "ip": "10.216.1.21",
+                "odoo_url": "https://odoo.example.com"}
+        vals.update(kw)
+        p = Pointeuse(**vals)
+        db.session.add(p)
+        db.session.commit()
+        return p.id
+
+
+# --- I1 / R8 : test avant la mise en service, jamais de synchro sans jeton ---
+def test_test_request_on_inactive_pointeuse_gives_test_job(app, two_pcs):
+    from app.models import Pointeuse
+
+    _, pid, hb = two_pcs
+    with app.app_context():
+        p = db.session.get(Pointeuse, pid)
+        p.active, p.test_requested = False, True
+        db.session.commit()
+    job = hb("A-PC")["pointeuse_jobs"][0]
+    assert job["kind"] == "test" and "odoo_token" not in job
+
+
+def test_test_request_without_token_gives_test_job(client, app):
+    with app.app_context():
+        site = _site()
+    pc = _agent_online(client, app, site, ["10.216.1.30/24"], hostname="A-PC")
+    _sans_jeton(app, site, odoo_url=None, active=False, test_requested=True)
+    job = _hb(client, pc[0], pc[1], ["10.216.1.30/24"], hostname="A-PC")["pointeuse_jobs"][0]
+    assert job["kind"] == "test"
+
+
+@pytest.mark.parametrize("manque", [{"odoo_token_enc": None}, {"odoo_url": None}])
+def test_active_pointeuse_without_token_or_url_never_gets_sync_job(client, app, manque):
+    from app.models import Pointeuse, PointeuseTentative
+
+    with app.app_context():
+        site = _site()
+    pc = _agent_online(client, app, site, ["10.216.1.30/24"], hostname="A-PC")
+    pid = _pointeuse(app, site)
+    with app.app_context():
+        p = db.session.get(Pointeuse, pid)
+        for k, v in manque.items():
+            setattr(p, k, v)
+        db.session.commit()
+    assert "pointeuse_jobs" not in _hb(client, pc[0], pc[1], ["10.216.1.30/24"], hostname="A-PC")
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).lease_until is None
+        assert db.session.query(PointeuseTentative).count() == 0
+
+
+@pytest.mark.parametrize("manque", [{"odoo_token_enc": None}, {"odoo_url": None}])
+def test_sync_job_guard_even_if_due(client, app, monkeypatch, manque):
+    # Garde de jobs_for_agent, indépendante de is_due : jamais de synchro sans jeton
+    # ni adresse, même si une règle de « due » venait à changer.
+    from app import pointeuse_scheduler as sch
+    from app.models import Agent, Pointeuse, PointeuseTentative, utcnow
+
+    with app.app_context():
+        site = _site()
+    _agent_online(client, app, site, ["10.216.1.30/24"], hostname="A-PC")
+    pid = _pointeuse(app, site)
+    with app.app_context():
+        p = db.session.get(Pointeuse, pid)
+        for k, v in manque.items():
+            setattr(p, k, v)
+        db.session.commit()
+    monkeypatch.setattr(sch, "is_due", lambda p, now: True)
+    with app.app_context():
+        a = db.session.query(Agent).filter_by(hostname="A-PC").one()
+        assert sch.jobs_for_agent(a, utcnow()) == []
+        assert db.session.get(Pointeuse, pid).lease_until is None
+        assert db.session.query(PointeuseTentative).count() == 0
+
+
+def test_is_due_rules():
+    from datetime import timedelta
+    from app.models import Pointeuse, utcnow
+    from app.pointeuse_scheduler import is_due
+
+    now = utcnow()
+
+    def mk(**kw):
+        vals = {"name": "x", "active": True, "blocked": False, "test_requested": False,
+                "odoo_token_enc": "chiffre", "odoo_url": "https://o.example.com",
+                "next_due_at": now}
+        vals.update(kw)
+        return Pointeuse(**vals)
+
+    assert is_due(mk(), now) is True
+    assert is_due(mk(next_due_at=None), now) is True
+    assert is_due(mk(next_due_at=now + timedelta(seconds=1)), now) is False
+    assert is_due(mk(active=False), now) is False
+    assert is_due(mk(blocked=True), now) is False
+    assert is_due(mk(odoo_token_enc=None), now) is False
+    assert is_due(mk(odoo_url=None), now) is False
+    assert is_due(mk(lease_until=now + timedelta(minutes=1)), now) is False
+    # Le test de lecture passe avant tout le reste, sauf une réservation en cours.
+    for kw in ({"active": False}, {"blocked": True}, {"odoo_token_enc": None},
+               {"odoo_url": None}, {"next_due_at": now + timedelta(hours=1)}):
+        assert is_due(mk(test_requested=True, **kw), now) is True, kw
+    assert is_due(mk(test_requested=True, lease_until=now), now) is False
+
+
+def test_create_without_token_nor_url(app, admin_session):
+    from app.models import Pointeuse
+    import uuid as _u
+
+    site = _mk_site(app)
+    r = admin_session.post("/api/v1/pointeuses", json={
+        "name": "Sahloul 1", "site_id": site, "ip": "10.216.1.21", "active": False})
+    assert r.status_code == 201, r.get_data(as_text=True)
+    assert r.get_json()["has_token"] is False
+    pid = r.get_json()["id"]
+    d = admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()
+    assert d["has_token"] is False and d["active"] is False and d["odoo_url"] is None
+    # Champs vides du formulaire : comme absents.
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(
+        site, name="Sahloul 2", odoo_url="  ", odoo_token=" \n "))
+    assert r.status_code == 201 and r.get_json()["has_token"] is False
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(r.get_json()["id"]))
+        assert p.odoo_url is None and p.odoo_token_enc is None
+    # Donnés, ils restent vérifiés ; nom, emplacement et IP restent obligatoires.
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(site, odoo_token=5))
+    assert r.status_code == 400
+    assert admin_session.post("/api/v1/pointeuses", json=_payload(
+        site, odoo_url="http://x.odoo.com")).status_code == 400
+    for k in ("name", "site_id", "ip"):
+        body = _payload(site)
+        del body[k]
+        assert admin_session.post("/api/v1/pointeuses", json=body).status_code == 400, k
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(site, name="Avec"))
+    assert r.status_code == 201 and r.get_json()["has_token"] is True
+
+
+def test_patch_empty_odoo_url_removes_it(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}", json={"odoo_url": ""})
+    assert r.status_code == 200 and r.get_json()["changed"] == ["odoo_url"]
+    assert admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()["odoo_url"] is None
+
+
+# --- I2 : résultat du test visible -------------------------------------------
+def test_detail_and_list_show_device_fields_and_last_test(app, admin_session):
+    from datetime import timedelta
+    from app.models import Pointeuse, PointeuseTentative, utcnow
+    import uuid as _u
+
+    site = _mk_site(app)
+    # Le PC d'abord : son battement ne doit pas prendre de tâche de synchro ici.
+    aid, _ = _agent_online(admin_session, app, _u.UUID(site), ["10.216.1.5/24"],
+                           hostname="PC-A")
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    now = utcnow()
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        p.serial, p.device_name, p.firmware, p.user_count = "CAD82", "X628-C", "Ver 6.60", 109
+        for minutes, kind, status, ek, msg in (
+                (30, "test", "ok", None, None),
+                (10, "test", "error", "pointeuse_refuse", "Unauthenticated"),
+                (1, "sync", "ok", None, None)):
+            db.session.add(PointeuseTentative(
+                pointeuse_id=p.id, agent_id=_u.UUID(aid), kind=kind, status=status,
+                error_kind=ek, message=msg, record_count=71412,
+                started_at=now - timedelta(minutes=minutes),
+                finished_at=now - timedelta(minutes=minutes)))
+        db.session.commit()
+    d = admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()
+    assert (d["serial"], d["device_name"], d["firmware"], d["user_count"]) == (
+        "CAD82", "X628-C", "Ver 6.60", 109)
+    lt = d["last_test"]
+    assert (lt["status"], lt["error_kind"], lt["message"], lt["hostname"]) == (
+        "error", "pointeuse_refuse", "Unauthenticated", "PC-A")
+    assert lt["started_at"] and lt["finished_at"]
+    assert d["tentatives"][0]["record_count"] == 71412
+    row = admin_session.get("/api/v1/pointeuses").get_json()["pointeuses"][0]
+    assert (row["serial"], row["device_name"], row["firmware"], row["user_count"]) == (
+        "CAD82", "X628-C", "Ver 6.60", 109)
+
+
+def test_detail_last_test_none_without_test(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    assert admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()["last_test"] is None
+
+
+# --- I3 / R9 : « À jour » seulement après une synchro récente ----------------
+def test_state_of_up_to_date_needs_recent_success():
+    from datetime import timedelta
+    from app.models import Pointeuse, utcnow
+    from app.pointeuse_scheduler import state_of
+
+    now = utcnow()
+    fenetre = timedelta(seconds=5 * 60 + 240 + 60)
+
+    def mk(**kw):
+        return Pointeuse(name="x", active=True, blocked=False, interval_min=5, **kw)
+
+    assert state_of(mk(), now) == "en_retard"                        # jamais synchronisée
+    assert state_of(mk(last_success_at=now), now) == "a_jour"
+    assert state_of(mk(last_success_at=now - fenetre), now) == "a_jour"
+    assert state_of(mk(last_success_at=now - fenetre - timedelta(seconds=1)), now) == "en_retard"
+    p = mk(last_success_at=now - fenetre - timedelta(minutes=4))
+    p.interval_min = 10                                              # fenêtre plus large
+    assert state_of(p, now) == "a_jour"
+    # L'ordre des priorités ne change pas.
+    old = now - timedelta(days=1)
+    assert state_of(mk(waiting_since=now, last_success_at=old), now) == "attente"
+    assert state_of(mk(failing_since=now, waiting_since=now, last_success_at=now), now) == "echec"
+
+
+# --- I4 / R10 : pauses remises à zéro ; un test raté n'aggrave rien ---------
+def _deux_pc_en_pause(app, pid, aids):
+    from datetime import timedelta
+    from app.models import PointeusePc, utcnow
+
+    with app.app_context():
+        for aid in aids:
+            db.session.add(PointeusePc(pointeuse_id=pid, agent_id=aid, consecutive_unreachable=3,
+                                       pause_until=utcnow() + timedelta(hours=24),
+                                       last_fail_kind="pointeuse_injoignable"))
+        db.session.commit()
+
+
+def _pauses(app, pid):
+    from app.models import PointeusePc
+
+    with app.app_context():
+        return sorted((s.pause_until is None, s.consecutive_unreachable)
+                      for s in db.session.query(PointeusePc).filter_by(pointeuse_id=pid))
+
+
+def _deux_agents(app):
+    from app.models import Agent
+
+    with app.app_context():
+        ids = []
+        for n in ("PC-1", "PC-2"):
+            a = Agent(machine_id="M-" + n, hostname=n, token_hash="x" + n)
+            db.session.add(a)
+            db.session.flush()
+            ids.append(a.id)
+        db.session.commit()
+        return ids
+
+
+@pytest.mark.parametrize("champ,valeur", [("ip", "10.216.1.22"), ("port", 4371),
+                                          ("comm_key", "1234")])
+def test_patch_connection_setting_clears_pauses(app, admin_session, champ, valeur):
+    import uuid as _u
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    _deux_pc_en_pause(app, _u.UUID(pid), _deux_agents(app))
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}", json={"name": "Autre nom"})
+    assert r.status_code == 200
+    assert _pauses(app, _u.UUID(pid)) == [(False, 3), (False, 3)]     # rien d'autre ne lève
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}", json={champ: valeur})
+    assert r.status_code == 200 and champ in r.get_json()["changed"]
+    assert _pauses(app, _u.UUID(pid)) == [(True, 0), (True, 0)]
+
+
+@pytest.mark.parametrize("action", ["sync-now", "unblock"])
+def test_sync_now_and_unblock_clear_pauses(app, admin_session, action):
+    import uuid as _u
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    _deux_pc_en_pause(app, _u.UUID(pid), _deux_agents(app))
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/test").status_code == 200
+    assert _pauses(app, _u.UUID(pid)) == [(False, 3), (False, 3)]     # le test, non
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/{action}").status_code == 200
+    assert _pauses(app, _u.UUID(pid)) == [(True, 0), (True, 0)]
+
+
+@pytest.mark.parametrize("kind", ["pointeuse_injoignable", "pointeuse_erreur",
+                                  "pointeuse_refuse", "odoo_refuse", "odoo_injoignable"])
+def test_failed_test_report_only_closes_attempt(app, duo, clock, n8n, kind):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    due = clock() + timedelta(hours=1)
+    with app.app_context():
+        p = duo.p()
+        p.test_requested, p.next_due_at = True, due
+        db.session.commit()
+    job = duo.job("A-PC")
+    assert job["kind"] == "test"
+    t = clock.advance(seconds=12)
+    assert duo.report("A-PC", job["job_id"], _err(kind, "raté")).status_code == 200
+    with app.app_context():
+        tt = duo.tentative(job["job_id"])
+        assert (tt.status, tt.error_kind, tt.message) == ("error", kind, "raté")
+        s = duo.pc("A-PC")
+        assert s.last_fail_kind == kind and aware(s.last_fail_at) == t
+        assert s.pause_until is None and s.consecutive_unreachable == 0
+        p = duo.p()
+        assert p.failing_since is None and p.last_failure_at is None
+        assert aware(p.next_due_at) == due and p.blocked is False
+        assert p.blocked_message is None and p.alert_blocked_at is None
+        assert p.alert_failure_at is None and p.lease_until is None
+    assert n8n == []
+    # Le même PC peut retenter tout de suite.
+    with app.app_context():
+        duo.p().test_requested = True
+        db.session.commit()
+    assert duo.job("A-PC")["kind"] == "test"
+
+
+def test_expired_test_lease_does_not_escalate(app, duo, clock, n8n):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware, expire_leases
+
+    due = clock() + timedelta(hours=1)
+    with app.app_context():
+        p = duo.p()
+        p.test_requested, p.next_due_at = True, due
+        db.session.commit()
+    job = duo.job("A-PC")
+    with app.app_context():
+        t = aware(duo.p().lease_until) + timedelta(seconds=1)
+        assert expire_leases(t) == 1
+    with app.app_context():
+        assert duo.tentative(job["job_id"]).status == "no_report"
+        s = duo.pc("A-PC")
+        assert s.last_fail_kind == "no_report" and aware(s.last_fail_at) == t
+        assert s.pause_until is None and s.consecutive_unreachable == 0
+        p = duo.p()
+        assert p.failing_since is None and p.last_failure_at is None
+        assert aware(p.next_due_at) == due and p.lease_until is None
+    assert n8n == []
+
+
+# --- I5 / R11 : durée de la réservation donnée en secondes -------------------
+def test_job_payload_has_expires_in_s(app, duo, clock):
+    from datetime import timedelta
+
+    job = duo.job("A-PC")
+    assert job["expires_in_s"] == 240 and type(job["expires_in_s"]) is int
+    deadline = (clock() + timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert job["deadline"] == deadline
+
+
+# --- m1 : une pointeuse en panne ne fait pas perdre les tâches déjà prises ----
+def test_one_failing_pointeuse_keeps_earlier_jobs(client, app, monkeypatch):
+    from app import pointeuse_scheduler as sch
+    from app.models import Pointeuse, PointeuseTentative
+
+    with app.app_context():
+        site = _site()
+    pc = _agent_online(client, app, site, ["10.216.1.30/24"], hostname="A-PC")
+    pa = _pointeuse(app, site)
+    pb = _pointeuse(app, site, ip="10.216.1.49")
+    with app.app_context():
+        db.session.get(Pointeuse, pa).name = "A-Entrée"
+        db.session.get(Pointeuse, pb).name = "B-Sortie"
+        db.session.commit()
+    vraie = sch._comm_key
+
+    def casse(p):
+        if p.id == pb:
+            raise RuntimeError("panne")
+        return vraie(p)
+
+    monkeypatch.setattr(sch, "_comm_key", casse)
+    jobs = _hb(client, pc[0], pc[1], ["10.216.1.30/24"], hostname="A-PC").get("pointeuse_jobs")
+    assert [j["pointeuse_id"] for j in jobs or []] == [str(pa)]
+    with app.app_context():
+        assert db.session.get(Pointeuse, pa).lease_until is not None
+        assert db.session.get(Pointeuse, pb).lease_until is None
+        assert [t.pointeuse_id for t in db.session.query(PointeuseTentative)] == [pa]
+
+
+# --- m4 : pas de tâche quand l'agent va se mettre à jour ---------------------
+def test_no_pointeuse_job_when_agent_update_announced(app, two_pcs, monkeypatch):
+    from app import api_agent
+    from app.models import Pointeuse, PointeuseTentative
+
+    _, pid, hb = two_pcs
+    monkeypatch.setattr(api_agent, "_agent_update_for",
+                        lambda agent: {"version": "9.9.9", "url": "x", "sha256": "y", "size": 1})
+    body = hb("A-PC")
+    assert body["agent_update"]["version"] == "9.9.9" and "pointeuse_jobs" not in body
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).lease_until is None
+        assert db.session.query(PointeuseTentative).count() == 0
+
+
+# --- m9 : IP locales trop larges ou non précisées ignorées -------------------
+def test_heartbeat_ignores_wide_or_unspecified_local_ipv4(client, app):
+    import uuid
+    from app.models import Agent
+
+    aid, tok = _enroll(client)
+    client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok), json={
+        "metrics": {}, "local_ipv4": ["0.0.0.0/0", "0.0.0.0/8", "0.0.0.0/24", "10.0.0.5/7",
+                                      "10.0.0.6/0", "10.216.1.5/8", "10.216.1.6/24"]})
+    with app.app_context():
+        assert db.session.get(Agent, uuid.UUID(aid)).local_ipv4 == [
+            "10.216.1.5/8", "10.216.1.6/24"]
+
+
+# --- Pages : formulaires (I1, m8) --------------------------------------------
+def test_create_form_has_unchecked_active_and_optional_token(app, admin_session):
+    import re
+
+    html = admin_session.get("/pointeuses").get_data(as_text=True)
+    active = re.search(r'<input[^>]*id="pt-active"[^>]*>', html)
+    assert active and "checked" not in active.group(0)
+    token = re.search(r'<input[^>]*id="pt-token"[^>]*>', html).group(0)
+    url = re.search(r'<input[^>]*id="pt-url"[^>]*>', html).group(0)
+    assert "required" not in token and "required" not in url
+
+
+def test_detail_form_can_remove_comm_key(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    html = admin_session.get(f"/pointeuses/{pid}").get_data(as_text=True)
+    assert 'id="f-comm-clear"' in html

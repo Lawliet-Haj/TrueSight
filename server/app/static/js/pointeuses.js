@@ -1,7 +1,9 @@
 // TrueSight — page Pointeuses : liste par emplacement + création (super-administrateur).
 // Données : GET /api/v1/pointeuses → {pointeuses:[{id,name,site:{id,name},ip,state,
-//   last_success_at,holder,last_clock_offset_s,record_count,record_capacity,
-//   waiting_since,failing_since,blocked_message,...}]} ; GET /api/v1/sites pour le formulaire.
+//   last_success_at,holder,last_clock_offset_s,record_count,record_capacity,serial,
+//   device_name,firmware,user_count,waiting_since,failing_since,blocked_message,...}]} ;
+//   GET /api/v1/sites pour le formulaire. state : a_jour, en_retard, attente, echec,
+//   bloquee, inactive.
 (function () {
   "use strict";
 
@@ -40,6 +42,11 @@
     switch (p.state) {
       case "a_jour":
         return '<span class="badge ok">À jour</span>';
+      case "en_retard":
+        // Pas d'alerte : personne n'a échoué, la synchro n'a simplement pas eu lieu.
+        return '<span class="badge warn">En retard · ' + (p.last_success_at
+          ? "dernière synchro réussie : " + esc(fmtDate(p.last_success_at))
+          : "jamais synchronisée") + "</span>";
       case "attente":
         return '<span class="badge warn" title="' + esc(fmtDate(p.waiting_since)) + '">' +
           "En attente d'un PC depuis " + esc(fmtDate(p.waiting_since)) + "</span>";
@@ -135,13 +142,17 @@
       msg.textContent = "";
       msg.className = "form-msg";
       var tokenEl = document.getElementById("pt-token");
+      // Adresse et jeton Odoo facultatifs : une pointeuse s'ajoute inactive, se teste,
+      // puis reçoit son jeton et s'active depuis sa fiche.
       var payload = {
         name: document.getElementById("pt-name").value,
         site_id: siteSel.value,
         ip: document.getElementById("pt-ip").value,
-        odoo_url: document.getElementById("pt-url").value,
-        odoo_token: tokenEl.value,
+        active: document.getElementById("pt-active").checked,
       };
+      var url = document.getElementById("pt-url").value.trim();
+      if (url !== "") payload.odoo_url = url;
+      if (tokenEl.value.trim() !== "") payload.odoo_token = tokenEl.value;
       try {
         var resp = await fetch("/api/v1/pointeuses", {
           method: "POST",

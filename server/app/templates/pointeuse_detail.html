@@ -50,6 +50,7 @@
         <div class="field"><label for="f-comm">Comm Key <span id="f-comm-state" class="text-dim"></span></label>
           <input type="password" id="f-comm" class="input" autocomplete="new-password"
                  placeholder="vide : inchangée"></div>
+        <div class="field" id="f-comm-clear-wrap" hidden><label><input type="checkbox" id="f-comm-clear"> Retirer la Comm Key</label></div>
         <div class="field"><label><input type="checkbox" id="f-setclock"> Remettre la pointeuse à l'heure</label></div>
         <div class="field"><label><input type="checkbox" id="f-active"> Active</label></div>
         <button type="submit" class="btn go" id="f-save">Enregistrer</button>
@@ -85,7 +86,7 @@
       <span class="tag">50 dernières</span></div>
     <div class="scroll-y sticky-head" style="max-height:none">
       <table>
-        <thead><tr><th>Début</th><th>PC</th><th>Type</th><th>Résultat</th><th>Envoyés</th><th>Créés</th><th>Déjà</th><th>Anomalies</th><th>Durée</th><th>Message</th></tr></thead>
+        <thead><tr><th>Début</th><th>PC</th><th>Type</th><th>Résultat</th><th>Pointages lus</th><th>Envoyés</th><th>Créés</th><th>Déjà</th><th>Anomalies</th><th>Durée</th><th>Message</th></tr></thead>
         <tbody id="pd-tents"></tbody>
       </table>
     </div>

@@ -107,12 +107,17 @@ def _validate(data: dict, creating: bool) -> dict:
         except ValueError:
             raise _Invalid("adresse IP (IPv4) invalide") from None
         out["ip"] = ip
-    if "odoo_url" in data or creating:
+    if "odoo_url" in data:
+        # Facultative (décision R8) : sans elle, la pointeuse peut être testée mais
+        # jamais synchronisée. Vide = absente ; donnée, elle doit être en https://.
         url = _clean_str(data.get("odoo_url"))
-        url = url.rstrip("/").strip() if isinstance(url, str) else ""
-        if not url.startswith("https://") or len(url) <= len("https://"):
-            raise _Invalid("adresse Odoo en https:// obligatoire")
-        out["odoo_url"] = url
+        if url is None or url == "":
+            out["odoo_url"] = None
+        else:
+            url = url.rstrip("/").strip() if isinstance(url, str) else ""
+            if not url.startswith("https://") or len(url) <= len("https://"):
+                raise _Invalid("adresse Odoo en https:// obligatoire")
+            out["odoo_url"] = url
     for key, (lo, hi) in _INT_RANGES.items():
         if key in data and data[key] is not None:
             out[key] = _int_in(data, key, lo, hi)
@@ -137,6 +142,15 @@ def _clean_token(raw):
     return tok
 
 
+def _optional_token(raw):
+    """Jeton à la création : facultatif (décision R8) ; absent ou blanc = aucun."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str):
+        raise _Invalid("jeton Odoo invalide")
+    return _clean_token(raw)
+
+
 def _summary(p: Pointeuse, site, holder, now) -> dict:
     return {
         "id": str(p.id),
@@ -151,6 +165,11 @@ def _summary(p: Pointeuse, site, holder, now) -> dict:
         "last_clock_offset_s": p.last_clock_offset_s,
         "record_count": p.record_count,
         "record_capacity": p.record_capacity,
+        # Ce que la pointeuse a dit d'elle-même (test de lecture ou synchro).
+        "serial": p.serial,
+        "device_name": p.device_name,
+        "firmware": p.firmware,
+        "user_count": p.user_count,
         "waiting_since": _iso_utc(p.waiting_since),
         "failing_since": _iso_utc(p.failing_since),
         "blocked_message": p.blocked_message,
@@ -261,6 +280,23 @@ def get_pointeuse(pid):
               db.session.query(Agent).filter(Agent.id.in_(agent_ids))}
              if agent_ids else {})
     out["tentatives"] = [_tentative(t, hosts) for t in tents]
+    # Dernier « Tester la lecture » (même au-delà des 50 dernières tentatives).
+    last_test = (db.session.query(PointeuseTentative)
+                 .filter(PointeuseTentative.pointeuse_id == p.id,
+                         PointeuseTentative.kind == "test")
+                 .order_by(PointeuseTentative.started_at.desc())
+                 .first())
+    if last_test is not None and last_test.agent_id and last_test.agent_id not in hosts:
+        a = db.session.get(Agent, last_test.agent_id)
+        hosts[last_test.agent_id] = a.hostname if a else None
+    out["last_test"] = (None if last_test is None else {
+        "status": last_test.status,
+        "error_kind": last_test.error_kind,
+        "message": last_test.message,
+        "started_at": _iso_utc(last_test.started_at),
+        "finished_at": _iso_utc(last_test.finished_at),
+        "hostname": hosts.get(last_test.agent_id),
+    })
     return jsonify(out)
 
 
@@ -274,11 +310,14 @@ def create_pointeuse():
         return jsonify(_NO_KEY), 503
     try:
         vals = _validate(data, creating=True)
-        token = _clean_token(data.get("odoo_token"))
+        token = _optional_token(data.get("odoo_token"))
     except _Invalid as e:
         return jsonify({"error": str(e)}), 400
     comm_key = vals.pop("comm_key", None)
-    p = Pointeuse(**vals, odoo_token_enc=encrypt_secret(token),
+    # Jeton et adresse Odoo facultatifs (décision R8) : sans eux, la pointeuse se
+    # teste (« Tester la lecture ») mais ne se synchronise jamais.
+    p = Pointeuse(**vals,
+                  odoo_token_enc=encrypt_secret(token) if token is not None else None,
                   comm_key_enc=(encrypt_secret(str(comm_key))
                                 if comm_key is not None else None),
                   next_due_at=utcnow())
@@ -287,7 +326,7 @@ def create_pointeuse():
     write_audit(action="pointeuse.create", user_id=g.user.id,
                 details={"pointeuse_id": str(p.id), "name": p.name}, commit=False)
     db.session.commit()
-    return jsonify({"id": str(p.id)}), 201
+    return jsonify({"id": str(p.id), "has_token": bool(p.odoo_token_enc)}), 201
 
 
 @bp.patch("/pointeuses/<pid>")
@@ -317,6 +356,10 @@ def update_pointeuse(pid):
         if getattr(p, k) != v:
             setattr(p, k, v)
             changed.append(k)
+    if {"ip", "port", "comm_key"} & set(changed):
+        # Réglage de connexion changé : les pauses venaient peut-être de lui (R10 a).
+        db.session.flush()  # la pointeuse d'abord, l'état des PC ensuite
+        sch.reset_pauses(p.id)
     write_audit(action="pointeuse.update", user_id=g.user.id,
                 details={"pointeuse_id": str(p.id), "fields": changed}, commit=False)
     db.session.commit()
@@ -384,6 +427,8 @@ def _action(pid, audit_action, apply):
 def sync_now(pid):
     def apply(p):
         p.next_due_at = utcnow()
+        db.session.flush()
+        sch.reset_pauses(p.id)  # R10 a : tous les PC peuvent reprendre la main
     return _action(pid, "pointeuse.sync_now", apply)
 
 
@@ -403,4 +448,6 @@ def unblock(pid):
         p.blocked_message = None
         p.next_due_at = utcnow()
         clear_alert(p, "reglage")
+        db.session.flush()
+        sch.reset_pauses(p.id)  # R10 a
     return _action(pid, "pointeuse.unblock", apply)

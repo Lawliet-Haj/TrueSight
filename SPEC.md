@@ -186,6 +186,47 @@ Le serveur stocke `token_hash = sha256(agent_token)`. L'agent stocke `agent_id` 
 ```
 Effets : MAJ `agents.last_seen_at`, insertion `metrics`. `config` permet un pilotage centralisé des intervalles (l'agent l'applique).
 
+**Pointeuses ZKTeco** (agent ≥ 1.6.0 ; conception : `docs/superpowers/specs/2026-12-01-pointeuses-design.md`).
+- Requête : `"local_ipv4": ["10.216.1.129/24", …]` (facultatif) — adresses IPv4 locales du poste
+  (cartes actives, sans boucle locale, APIPA ni 0.0.0.0). Le serveur garde au plus 16 entrées
+  valides et ignore 0.0.0.0 et les réseaux plus larges qu'un /8 ; clé absente = valeur inchangée.
+- Réponse : `"pointeuse_jobs"`, présent seulement s'il y a une tâche (jamais pour un agent
+  < 1.6.0, jamais quand la même réponse annonce `agent_update`) :
+```jsonc
+"pointeuse_jobs": [{
+  "job_id": "uuid", "kind": "sync",          // "sync" ou "test" (test de lecture, sans Odoo)
+  "pointeuse_id": "uuid", "name": "Sahloul 1",
+  "ip": "10.216.1.21", "port": 4370, "comm_key": 0,
+  "set_clock": false, "clock_threshold_s": 60,
+  "expires_in_s": 240,                       // durée de la réservation, en secondes
+  "deadline": "2026-12-02T09:04:00Z",        // fin de la réservation, pour information
+  "previous_fingerprint": "sha256…", "previous_record_count": 70525,
+  "odoo_url": "https://…", "odoo_token": "…" // tâche "sync" seulement
+}]
+```
+  L'agent borne la tâche avec son horloge **monotone** : réception + `expires_in_s` − 30 s − 2 s.
+  Son horloge murale n'est jamais lue. Le jeton Odoo ne figure que dans cette réponse, remise
+  au seul PC choisi ; il n'est jamais passé au programme de lecture.
+
+### 2.2 bis `POST /api/v1/agents/{agent_id}/pointeuse-jobs/{job_id}`
+Compte rendu d'une tâche de pointeuse, par le PC qui l'a reçue (authentification de l'agent).
+```jsonc
+// requête
+{ "ok": false, "error_kind": "pointeuse_injoignable", "message": "timed out",
+  "serial": "CAD8213860002", "device_name": "X628-C", "firmware": "Ver 6.60",
+  "record_count": 71412, "record_capacity": 100000, "user_count": 109,
+  "fingerprint": "sha256…", "full_resend": false,
+  "sent": 12, "created": 10, "already": 2, "anomalies": 0, "bad_clock": 0,
+  "clock_offset_s": -3, "clock_set": false, "duration_s": 4.5 }
+// réponse 200
+{ "ok": true }
+```
+`error_kind` : `pointeuse_injoignable`, `pointeuse_refuse`, `pointeuse_erreur`,
+`odoo_injoignable`, `odoo_refuse` (toute autre valeur vaut `pointeuse_erreur`). 404 : tâche
+ou pointeuse inconnue ; 409 : tâche d'un autre PC ou déjà close (réservation expirée,
+rejeu) ; 400 : corps qui n'est pas un objet JSON. Ni nom ni pointage : seulement des
+nombres, des heures et des messages.
+
 ### 2.3 `POST /api/v1/agents/{agent_id}/inventory`
 ```jsonc
 // requête
@@ -263,6 +304,8 @@ Effets : upsert `command_results`, `commands.status = done` (ou `error` si exit_
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | (obligatoire au 1er boot) | crée l'admin initial si absent |
 | `ALERT_DISK_LOW_PCT` | `10` | % disque libre déclenchant l'alerte |
 | `ALERT_CPU_HIGH_PCT` | `90` | % CPU soutenu |
+| `POINTEUSES_KEY` | (vide) | clé Fernet qui chiffre jetons Odoo et Comm Key des pointeuses ; vide → aucune pointeuse ne peut être enregistrée. Générer une fois : `python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"` ; changée = secrets à ressaisir |
+| `POINTEUSES_ENABLED` | `true` | `false` → plus aucune tâche de pointeuse confiée aux PC |
 
 ### 4.2 Agent — `config.ini` (poussé par GPO) + `state.json` (généré)
 ```ini

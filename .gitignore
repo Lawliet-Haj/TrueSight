@@ -29,3 +29,7 @@ state.json
 
 # --- Journaux -----------------------------------------------------------------
 *.log
+
+# --- Espaces de travail (worktrees, suivi des plans) --------------------------
+.worktrees/
+.superpowers/

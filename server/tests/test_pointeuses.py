@@ -130,3 +130,48 @@ def test_site_with_pointeuse_cannot_be_deleted(admin_session, app):
         import uuid
 
         assert db.session.get(Site, uuid.UUID(sid)) is not None
+
+
+def test_heartbeat_stores_local_ipv4(client, app):
+    import uuid
+    from app.models import Agent
+
+    aid, tok = _enroll(client)
+    resp = client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok),
+                       json={"metrics": {}, "local_ipv4": ["10.216.1.129/24", "pas-une-ip", "fe80::1/64"]})
+    assert resp.status_code == 200
+    with app.app_context():
+        assert db.session.get(Agent, uuid.UUID(aid)).local_ipv4 == ["10.216.1.129/24"]
+
+
+def test_heartbeat_without_local_ipv4_keeps_previous(client, app):
+    import uuid
+    from app.models import Agent
+
+    aid, tok = _enroll(client)
+    client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok),
+                json={"metrics": {}, "local_ipv4": ["10.0.0.5/24"]})
+    client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok), json={"metrics": {}})
+    with app.app_context():
+        assert db.session.get(Agent, uuid.UUID(aid)).local_ipv4 == ["10.0.0.5/24"]
+
+
+def test_heartbeat_local_ipv4_capped_at_16(client, app):
+    import uuid
+    from app.models import Agent
+
+    aid, tok = _enroll(client)
+    ips = [f"10.0.0.{i}/24" for i in range(1, 30)]
+    client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok),
+                json={"metrics": {}, "local_ipv4": ips})
+    with app.app_context():
+        assert db.session.get(Agent, uuid.UUID(aid)).local_ipv4 == ips[:16]
+
+
+def test_agent_detail_exposes_local_ipv4(admin_session, client):
+    aid, tok = _enroll(client)
+    client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(tok),
+                json={"metrics": {}, "local_ipv4": ["192.168.1.20/24"]})
+    resp = admin_session.get(f"/api/v1/agents/{aid}")
+    assert resp.status_code == 200
+    assert resp.get_json()["local_ipv4"] == ["192.168.1.20/24"]

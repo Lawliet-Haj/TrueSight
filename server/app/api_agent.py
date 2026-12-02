@@ -3,6 +3,7 @@
 Tous les endpoints sont sous ``/api/v1``. Auth ``Bearer <agent_token>`` sauf
 ``/enroll`` (qui s'appuie sur le ``enrollment_token`` partagé dans le corps).
 """
+import ipaddress
 import time
 from collections import defaultdict
 from datetime import date, timedelta, timezone
@@ -385,6 +386,10 @@ def heartbeat(agent_id):
         agent.agent_version = data["agent_version"]
     if isinstance(data.get("hostname"), str) and data["hostname"]:
         agent.hostname = data["hostname"]
+    # IP locales (IPv4) : absent = colonne inchangée.
+    ips = _clean_local_ipv4(data.get("local_ipv4"))
+    if ips is not None:
+        agent.local_ipv4 = ips
 
     metric = Metric(
         agent_id=agent.id,
@@ -491,6 +496,27 @@ def _agent_update_for(agent: Agent) -> dict | None:
         "sha256": rel.sha256,
         "size": rel.size,
     }
+
+
+def _clean_local_ipv4(raw):
+    """Adresses IPv4 valides (forme normalisée, 16 au plus) ; None si la clé est absente
+    ou n'est pas une liste. Les chaînes invalides ou IPv6 sont ignorées en silence."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            iface = ipaddress.ip_interface(item.strip())
+        except ValueError:
+            continue
+        if iface.version != 4:
+            continue
+        out.append(str(iface))
+        if len(out) >= 16:
+            break
+    return out
 
 
 def _safe_int(value):

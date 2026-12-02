@@ -426,6 +426,7 @@ def get_agent(agent_id):
         "hardware": hardware_payload,
         "last_metric": last_metric_payload,
         "software_count": software_count,
+        "local_ipv4": agent.local_ipv4 or [],
     }
     return jsonify(payload), 200
 

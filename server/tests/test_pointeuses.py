@@ -1476,3 +1476,14 @@ def test_list_sorted_by_site_then_name(app, admin_session):
     rows = admin_session.get("/api/v1/pointeuses").get_json()["pointeuses"]
     assert [(r["site"]["name"], r["name"]) for r in rows] == [
         ("Alger", "Zeta"), ("Sahloul", "Alpha"), ("Sahloul", "Beta")]
+
+
+def test_non_object_json_body_is_400_not_500(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    for body in ([1], "x", 5):
+        for method, url in (("post", "/api/v1/pointeuses"),
+                            ("patch", f"/api/v1/pointeuses/{pid}"),
+                            ("post", f"/api/v1/pointeuses/{pid}/token")):
+            r = getattr(admin_session, method)(url, json=body)
+            assert r.status_code == 400, (method, url, body, r.status_code)

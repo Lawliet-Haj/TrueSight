@@ -42,6 +42,17 @@ class _Invalid(Exception):
     pass
 
 
+def _body():
+    """Corps JSON (objet) ; ``None`` s'il est d'un autre type (liste, texte, nombre)."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+_BAD_BODY = {"error": "corps JSON (objet) attendu"}
+
+
 def _get(pid):
     uid = _parse_uuid(pid)
     return db.session.get(Pointeuse, uid) if uid else None
@@ -237,7 +248,9 @@ def get_pointeuse(pid):
 @bp.post("/pointeuses")
 @superadmin_required
 def create_pointeuse():
-    data = request.get_json(silent=True) or {}
+    data = _body()
+    if data is None:
+        return jsonify(_BAD_BODY), 400
     if not secrets_available():
         return jsonify(_NO_KEY), 503
     try:
@@ -264,7 +277,9 @@ def update_pointeuse(pid):
     p = _get(pid)
     if p is None:
         return jsonify(_NOT_FOUND), 404
-    data = request.get_json(silent=True) or {}
+    data = _body()
+    if data is None:
+        return jsonify(_BAD_BODY), 400
     data.pop("odoo_token", None)  # le jeton ne change que par /token
     try:
         vals = _validate(data, creating=False)
@@ -297,8 +312,11 @@ def change_token(pid):
         return jsonify(_NOT_FOUND), 404
     if not secrets_available():
         return jsonify(_NO_KEY), 503
+    data = _body()
+    if data is None:
+        return jsonify(_BAD_BODY), 400
     try:
-        token = _clean_token((request.get_json(silent=True) or {}).get("odoo_token"))
+        token = _clean_token(data.get("odoo_token"))
     except _Invalid as e:
         return jsonify({"error": str(e)}), 400
     p.odoo_token_enc = encrypt_secret(token)

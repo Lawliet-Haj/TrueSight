@@ -946,3 +946,6 @@ pre.batch-out {
 
 /* Lien d'invitation affiché quand l'e-mail n'a pas pu partir. */
 .invite-link{display:flex;gap:8px;align-items:center;margin-top:8px;width:100%}
+
+/* L'attribut hidden doit gagner sur les classes qui fixent display (fiche pointeuse). */
+[hidden]{display:none !important}

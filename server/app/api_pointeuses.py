@@ -231,6 +231,25 @@ def get_pointeuse(pid):
             "last_ok_at": _iso_utc(s.last_ok_at) if s else None,
             "last_fail_kind": s.last_fail_kind if s else None,
         })
+    # PC qui seraient candidats sans une pause en cours (candidates() les exclut
+    # exactement pour cela : l'ordonnanceur en dépend, on ne le change pas).
+    cand_ids = {a.id for a in sch.candidates(p, now)}
+    paused = []
+    for a in sch._online_agents(p, now):
+        s = states.get(a.id)
+        if (a.id in cand_ids or s is None or s.pause_until is None
+                or sch.aware(s.pause_until) <= now or not sch._on_network(a, p.ip)):
+            continue
+        paused.append((sch.aware(s.pause_until), a, s))
+    for _, a, s in sorted(paused, key=lambda t: t[0]):
+        cands.append({
+            "id": str(a.id),
+            "hostname": a.hostname,
+            "role": "en_pause",
+            "pause_until": _iso_utc(s.pause_until),
+            "last_ok_at": _iso_utc(s.last_ok_at),
+            "last_fail_kind": s.last_fail_kind,
+        })
     out["candidates"] = cands
     out["off_network_online"] = [a.hostname for a in sch.off_network_online(p, now)]
     tents = (db.session.query(PointeuseTentative)

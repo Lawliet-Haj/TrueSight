@@ -1513,3 +1513,30 @@ def test_pointeuses_pages_need_login_and_admin(app, admin_session, client):
     viewer = _role_session(app, admin_session, "v2@medicofi.fr", "viewer")
     assert viewer.get("/pointeuses").status_code in (302, 403)
     assert 'href="/pointeuses"' not in viewer.get("/", follow_redirects=True).get_data(as_text=True)
+
+
+def test_detail_lists_paused_pc_with_role_en_pause(app, admin_session):
+    import uuid as _u
+    from datetime import timedelta
+    from app.models import PointeusePc, utcnow
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    _agent_online(admin_session, app, _u.UUID(site), ["10.216.1.5/24"], hostname="PC-OK")
+    aid, _ = _agent_online(admin_session, app, _u.UUID(site), ["10.216.1.6/24"],
+                           hostname="PC-PAUSE")
+    until = utcnow() + timedelta(minutes=9)
+    with app.app_context():
+        db.session.add(PointeusePc(pointeuse_id=_u.UUID(pid), agent_id=_u.UUID(aid),
+                                   pause_until=until, last_fail_kind="pointeuse_injoignable"))
+        db.session.commit()
+    d = admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()
+    assert [(c["hostname"], c["role"]) for c in d["candidates"]] == [
+        ("PC-OK", "candidat"), ("PC-PAUSE", "en_pause")]
+    assert d["candidates"][1]["pause_until"] is not None
+    assert d["candidates"][1]["last_fail_kind"] == "pointeuse_injoignable"
+
+
+def test_hidden_attribute_is_effective_in_css():
+    css = open(os.path.join(os.path.dirname(__file__), "..", "app", "static", "css",
+                            "app.css"), encoding="utf-8").read()
+    assert "[hidden]" in css and "display:none" in css.replace(" ", "")

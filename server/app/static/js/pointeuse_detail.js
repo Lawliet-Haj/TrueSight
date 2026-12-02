@@ -74,13 +74,14 @@
     $("pd-state").innerHTML = html;
   }
 
+  var ROLE = { titulaire: "Titulaire", candidat: "Candidat", en_pause: "En pause" };
   function renderCands(p) {
     var c = p.candidates || [];
     $("pd-cand-count").textContent = c.length + (c.length === 1 ? " PC" : " PC");
     $("pd-cands").innerHTML = c.length ? c.map(function (a) {
       var pausedNow = a.pause_until && new Date(a.pause_until).getTime() > Date.now();
       return "<tr><td>" + esc(a.hostname) + "</td>" +
-        '<td><span class="badge ' + (a.role === "titulaire" ? "ok" : "off") + '">' + esc(a.role) + "</span></td>" +
+        '<td><span class="badge ' + (a.role === "titulaire" ? "ok" : (a.role === "en_pause" ? "warn" : "off")) + '">' + esc(ROLE[a.role] || a.role) + "</span></td>" +
         "<td>" + (pausedNow ? '<span class="badge warn">' + esc(fmtDate(a.pause_until)) + "</span>" : "—") + "</td>" +
         '<td class="text-dim">' + esc(fmtDate(a.last_ok_at)) + "</td>" +
         '<td class="mono text-dim">' + esc(a.last_fail_kind || "—") + "</td></tr>";

@@ -989,6 +989,21 @@ def test_success_report_numbers_and_text_cleaned(app, duo, clock):
         assert tt.sent == 3 and len(tt.message) == 1000
 
 
+
+def test_report_with_lone_surrogates_is_cleaned(app, duo, clock):
+    # JSON valide, mais un « surrogate » isolé n'est pas encodable en UTF-8.
+    job = duo.job("A-PC")
+    raw = (r'{"ok": true, "serial": "CJDE\udcff2023", "device_name": "X\ud800", '
+           r'"firmware": "\udcff", "message": "x\ud800y", "fingerprint": "ab\udcff"}')
+    assert raw.isascii()  # les échappements arrivent tels quels au serveur
+    r = duo.report("A-PC", job["job_id"], raw=raw)
+    assert r.status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert (p.serial, p.device_name, p.firmware) == ("CJDE?2023", "X?", "?")
+        assert p.fingerprint == "ab?"
+        assert duo.tentative(job["job_id"]).message == "x?y"
+
 def test_raise_alert_once_and_clear(app, n8n):
     from datetime import timedelta
     from app.models import Pointeuse, utcnow
@@ -1003,12 +1018,77 @@ def test_raise_alert_once_and_clear(app, n8n):
         raise_alert(p, "memoire", 91.0, 90.0, now=t)
         raise_alert(p, "memoire", 92.0, 90.0, now=t + timedelta(minutes=1))
         assert aware(p.alert_memory_at) == t
+        assert n8n == []  # rien avant la validation
+        db.session.commit()
+        assert n8n == [("pointeuse_memoire", "Sortie", None, 91.0, 90.0)]
         clear_alert(p, "memoire")
         assert p.alert_memory_at is None
         raise_alert(p, "memoire", 93.0, 90.0)
         assert p.alert_memory_at is not None
+        db.session.commit()
     assert n8n == [("pointeuse_memoire", "Sortie", None, 91.0, 90.0),
                    ("pointeuse_memoire", "Sortie", None, 93.0, 90.0)]
+
+
+def test_rolled_back_alert_is_never_sent(app, n8n):
+    from app.models import Pointeuse
+    from app.pointeuse_alerts import raise_alert
+
+    with app.app_context():
+        p = Pointeuse(name="Sortie", site_id=_site())
+        db.session.add(p)
+        db.session.commit()
+        raise_alert(p, "memoire", 95.0, 90.0)
+        db.session.rollback()
+        assert p.alert_memory_at is None
+        db.session.commit()  # une validation ultérieure n'envoie rien non plus
+    assert n8n == []
+
+
+def test_alert_sent_after_commit_outside_transaction(app, duo, clock, monkeypatch):
+    from datetime import timedelta
+    from app import alerts
+    from app.pointeuse_scheduler import aware, expire_leases
+
+    seen = []
+
+    def fake(app_, alert_type, hostname, agent_id, value, threshold):
+        # Transaction close : verrous et connexion déjà rendus.
+        seen.append((alert_type, db.session().in_transaction()))
+        return True
+
+    monkeypatch.setattr(alerts, "_notify_n8n", fake)
+    # Compte rendu (requête) : alerte « réglage ».
+    job = duo.job("A-PC")
+    assert duo.report("A-PC", job["job_id"], _err("odoo_refuse", "HTTP 401")).status_code == 200
+    assert seen == [("pointeuse_reglage", False)]
+    # Expiration (battement, boucle de fond) : alerte « échec ».
+    with app.app_context():
+        p = duo.p()
+        p.blocked = False
+        p.failing_since = clock() - timedelta(hours=2)
+        p.last_failure_at = clock() - timedelta(minutes=1)
+        db.session.commit()
+    job = duo.job("A-PC") or duo.job("B-PC")
+    with app.app_context():
+        t = aware(duo.p().lease_until) + timedelta(seconds=1)
+        assert expire_leases(t) == 1
+    assert seen[1:] == [("pointeuse_echec", False)]
+
+
+def test_n8n_failure_after_commit_keeps_report_ok(app, duo, clock, monkeypatch):
+    from app import alerts
+
+    def boom(*args):
+        raise RuntimeError("n8n en panne")
+
+    monkeypatch.setattr(alerts, "_notify_n8n", boom)
+    job = duo.job("A-PC")
+    r = duo.report("A-PC", job["job_id"], _err("odoo_refuse", "HTTP 401"))
+    assert r.status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.blocked is True and p.alert_blocked_at is not None
 
 
 def test_waiting_since_set_without_candidate_and_no_alert(app, n8n):

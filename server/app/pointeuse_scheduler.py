@@ -98,9 +98,12 @@ def _float(v) -> float | None:
 
 
 def _text(v, limit: int) -> str | None:
-    """Chaîne nettoyée (sans caractère NUL, refusé par PostgreSQL), bornée."""
+    """Chaîne nettoyée, bornée : un « surrogate » isolé (JSON valide, mais pas
+    encodable en UTF-8 par le pilote de la base) devient « ? » ; le caractère
+    NUL, refusé par PostgreSQL, est retiré."""
     if not isinstance(v, str):
         return None
+    v = v.encode("utf-8", "replace").decode("utf-8")
     return v.replace("\x00", "").strip()[:limit] or None
 
 

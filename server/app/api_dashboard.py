@@ -31,6 +31,7 @@ from .models import (
     HardwareInventory,
     Metric,
     PatchJob,
+    Pointeuse,
     RemediationAttempt,
     RemoteSession,
     ServiceWatch,
@@ -1412,6 +1413,9 @@ def delete_site(site_id):
     site = db.session.get(Site, sid)
     if site is None:
         return jsonify({"error": "emplacement introuvable"}), 404
+
+    if db.session.query(Pointeuse.id).filter_by(site_id=sid).first() is not None:
+        return jsonify({"error": "des pointeuses utilisent cet emplacement"}), 409
 
     name = site.name
     db.session.query(Agent).filter_by(site_id=sid).update(

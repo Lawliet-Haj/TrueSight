@@ -225,6 +225,12 @@ class Config:
     AI_MAX_TOOL_ITERS = _get_int("AI_MAX_TOOL_ITERS", 8)
     AI_MAX_TOKENS = _get_int("AI_MAX_TOKENS", 4000)
 
+    # --- Pointeuses ZKTeco ---------------------------------------------------
+    # Clé Fernet (urlsafe base64) qui chiffre le jeton Odoo et la Comm Key en base.
+    # Vide : les secrets ne peuvent être ni écrits ni lus.
+    POINTEUSES_KEY = os.environ.get("POINTEUSES_KEY", "").strip()
+    POINTEUSES_ENABLED = _get_bool("POINTEUSES_ENABLED", True)
+
 
 class TestConfig(Config):
     """Configuration dédiée aux tests (SQLite en mémoire, pas de thread)."""
@@ -234,6 +240,8 @@ class TestConfig(Config):
     TESTING = True
     SESSION_COOKIE_SECURE = False
     SECRET_KEY = "test-secret-key"
+    # Clé Fernet fixe (test uniquement).
+    POINTEUSES_KEY = "Vrb5YxiVVYn0pG1h9mUUzUQ3fE0Wm1qXwT1p8bQe3sA="
     ENROLLMENT_TOKEN = "test-enrollment-token"
     ADMIN_EMAIL = "admin@test.local"
     ADMIN_PASSWORD = "test-admin-password"

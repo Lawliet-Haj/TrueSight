@@ -92,6 +92,9 @@ class Agent(db.Model):
     site_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("sites.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # Adresses IPv4 locales du poste (« a.b.c.d/nn »), pour choisir un PC du bon
+    # réseau pour une pointeuse.
+    local_ipv4: Mapped[list | None] = mapped_column(JSONType)
 
     # Relations (suppression en cascade côté ORM + côté SGBD).
     hardware = relationship(
@@ -508,3 +511,110 @@ class RemoteSession(db.Model):
     requested_at: Mapped[datetime] = mapped_column(TZDateTime, default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(TZDateTime)
     ended_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+
+
+class Pointeuse(db.Model):
+    """Pointeuse ZKTeco lue par un PC du parc (table ``pointeuses``).
+
+    Le jeton Odoo et la Comm Key sont chiffrés (``pointeuse_crypto``) ; aucun
+    pointage ni nom de personne n'est stocké ici.
+    """
+
+    __tablename__ = "pointeuses"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("sites.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    ip: Mapped[str | None] = mapped_column(Text)
+    port: Mapped[int] = mapped_column(Integer, default=4370, nullable=False)
+    comm_key_enc: Mapped[str | None] = mapped_column(Text)
+    odoo_url: Mapped[str | None] = mapped_column(Text)
+    odoo_token_enc: Mapped[str | None] = mapped_column(Text)
+    interval_min: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    set_clock: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    clock_threshold_s: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    alert_after_min: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    blocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    blocked_message: Mapped[str | None] = mapped_column(Text)
+    test_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # PC titulaire (celui qui lit d'habitude) et réservation en cours.
+    holder_agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True
+    )
+    lease_agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(TZDateTime)
+    lease_job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    next_due_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_success_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_clock_offset_s: Mapped[int | None] = mapped_column(Integer)
+    record_count: Mapped[int | None] = mapped_column(Integer)
+    record_capacity: Mapped[int | None] = mapped_column(Integer)
+    user_count: Mapped[int | None] = mapped_column(Integer)
+    fingerprint: Mapped[str | None] = mapped_column(Text)
+    serial: Mapped[str | None] = mapped_column(Text)
+    device_name: Mapped[str | None] = mapped_column(Text)
+    firmware: Mapped[str | None] = mapped_column(Text)
+    failing_since: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_failure_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    waiting_since: Mapped[datetime | None] = mapped_column(TZDateTime)
+    alert_failure_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    alert_memory_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    alert_blocked_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime, default=utcnow)
+
+
+class PointeusePc(db.Model):
+    """État d'un PC vis-à-vis d'une pointeuse (table ``pointeuse_pc``)."""
+
+    __tablename__ = "pointeuse_pc"
+
+    pointeuse_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("pointeuses.id", ondelete="CASCADE"), primary_key=True
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True
+    )
+    last_ok_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_fail_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_fail_kind: Mapped[str | None] = mapped_column(Text)
+    consecutive_unreachable: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pause_until: Mapped[datetime | None] = mapped_column(TZDateTime)
+
+
+class PointeuseTentative(db.Model):
+    """Une tentative de lecture ou de test (table ``pointeuse_tentatives``).
+
+    ``id`` est aussi le ``job_id`` remis au PC. Gardées 30 jours.
+    """
+
+    __tablename__ = "pointeuse_tentatives"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    pointeuse_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("pointeuses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(Text, default="sync", nullable=False)  # sync|test
+    # running | ok | error | no_report
+    status: Mapped[str] = mapped_column(Text, default="running", nullable=False)
+    error_kind: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(TZDateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    sent: Mapped[int | None] = mapped_column(Integer)
+    created: Mapped[int | None] = mapped_column(Integer)
+    already: Mapped[int | None] = mapped_column(Integer)
+    anomalies: Mapped[int | None] = mapped_column(Integer)
+    bad_clock: Mapped[int | None] = mapped_column(Integer)
+    clock_offset_s: Mapped[int | None] = mapped_column(Integer)
+    clock_set: Mapped[bool | None] = mapped_column(Boolean)
+    full_resend: Mapped[bool | None] = mapped_column(Boolean)
+    record_count: Mapped[int | None] = mapped_column(Integer)
+    duration_s: Mapped[float | None] = mapped_column(Numeric)

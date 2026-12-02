@@ -223,6 +223,59 @@ if ($CertThumbprint -or $PfxPath) {
     Write-Host "Pour signer : .\build.ps1 -CertThumbprint <empreinte>  (cf. SIGNING.md)" -ForegroundColor DarkGray
 }
 
+# 5ter. Programme de lecture des pointeuses (truesight-pointeuse.exe), SEPARE de
+#       l'agent : sous licence GPL (pyzk), il est livre dans pointeuse\ avec ses
+#       sources. Construit apres l'agent, signe de la meme facon, avant l'empaquetage.
+Write-Host "Compilation du programme de lecture des pointeuses..." -ForegroundColor Yellow
+python -m PyInstaller `
+    --onedir `
+    --name "truesight-pointeuse" `
+    --console `
+    --noconfirm `
+    --paths "$scriptDir" `
+    --collect-submodules "zk" `
+    "$scriptDir\run_pointeuse.py"
+
+$pointeuseBuildDir = Join-Path $scriptDir "dist\truesight-pointeuse"
+$pointeuseExe = Join-Path $pointeuseBuildDir "truesight-pointeuse.exe"
+if (-not (Test-Path $pointeuseExe)) {
+    Write-Host "=== Build echoue : truesight-pointeuse.exe introuvable ===" -ForegroundColor Red
+    exit 1
+}
+
+if ($CertThumbprint -or $PfxPath) {
+    $signParamsP = @{ Path = $pointeuseExe }
+    if ($CertThumbprint) { $signParamsP["CertThumbprint"] = $CertThumbprint }
+    if ($PfxPath)        { $signParamsP["PfxPath"] = $PfxPath }
+    if ($PfxPassword)    { $signParamsP["PfxPassword"] = $PfxPassword }
+    & (Join-Path $scriptDir "sign.ps1") @signParamsP
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "=== Build interrompu : signature de truesight-pointeuse.exe echouee ===" -ForegroundColor Red
+        exit 1
+    }
+}
+
+# Copie dans le paquet de l'agent : dist\truesight-agent\pointeuse\
+$pointeuseDest = Join-Path $appDir "pointeuse"
+New-Item -ItemType Directory -Force -Path $pointeuseDest | Out-Null
+Copy-Item -Path (Join-Path $pointeuseBuildDir "*") -Destination $pointeuseDest -Recurse -Force
+
+# Sources (obligation GPL) : paquet du programme, run_pointeuse.py, pyzk tel
+# qu'installe, texte de la licence.
+$zkDir = (python -c "import zk, os; print(os.path.dirname(zk.__file__))").Trim()
+$srcStage = Join-Path $scriptDir "build\pointeuse-source"
+if (Test-Path $srcStage) { Remove-Item -Recurse -Force $srcStage -Confirm:$false }
+New-Item -ItemType Directory -Force -Path $srcStage | Out-Null
+Copy-Item -Recurse -Force (Join-Path $scriptDir "truesight_pointeuse") (Join-Path $srcStage "truesight_pointeuse")
+Copy-Item -Force (Join-Path $scriptDir "run_pointeuse.py") $srcStage
+Copy-Item -Recurse -Force $zkDir (Join-Path $srcStage "zk")
+Copy-Item -Force (Join-Path $scriptDir "truesight_pointeuse/COPYING") $srcStage
+Get-ChildItem -Path $srcStage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force -Confirm:$false
+$srcZip = Join-Path $pointeuseDest "truesight-pointeuse-source.zip"
+if (Test-Path $srcZip) { Remove-Item -Force $srcZip }
+Compress-Archive -Path (Join-Path $srcStage "*") -DestinationPath $srcZip -CompressionLevel Optimal
+Write-Host "Programme pointeuse : $pointeuseDest" -ForegroundColor Green
+
 # 6. Empaquetage : version.txt + zip versionné + empreinte SHA-256.
 #    Le zip (contenant le dossier truesight-agent\) se téléverse tel quel dans le
 #    dashboard (Réglages > Déploiement) → sert l'auto-update et le lien d'install.

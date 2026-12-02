@@ -49,10 +49,12 @@ class OdooPointeuse:
             rep = session.request(methode, self._url + CHEMIN + chemin, **kw)
         except requests.Timeout:
             raise OdooErreur("odoo_injoignable", "Odoo ne répond pas (délai dépassé)") from None
-        except requests.RequestException:
-            raise OdooErreur("odoo_injoignable", "Odoo est injoignable") from None
+        except requests.RequestException as exc:
+            # Le nom du type (SSLError, ConnectionError…) sert au diagnostic ; str(exc) est exclu.
+            raise OdooErreur("odoo_injoignable",
+                             "Odoo est injoignable (%s)" % type(exc).__name__) from None
         statut = rep.status_code
-        if statut in (401, 404, 409) or (400 <= statut < 500):
+        if statut in (401, 404, 409):
             raise OdooErreur("odoo_refuse", self._message(rep, statut))
         if statut != 200:
             raise OdooErreur("odoo_injoignable", "Odoo a répondu une erreur %s" % statut)
@@ -68,7 +70,14 @@ class OdooPointeuse:
     def _message(rep, statut: int) -> str:
         try:
             data = rep.json()
-            message = data.get("message") if isinstance(data, dict) else None
         except ValueError:
-            message = None
-        return str(message) if message else "Odoo a refusé la demande (code %s)" % statut
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        texte = "Odoo a refusé la demande (HTTP %s" % statut
+        if data.get("error"):
+            texte += ", %s" % data["error"]
+        texte += ")"
+        if data.get("message"):
+            texte += " : %s" % data["message"]
+        return texte

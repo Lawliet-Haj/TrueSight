@@ -93,3 +93,27 @@ def test_token_absent_from_exception_text():
             client(s).hello()
         assert TOKEN not in str(e.value) and TOKEN not in repr(e.value)
     assert TOKEN not in repr(client(Session()))
+
+
+@pytest.mark.parametrize("status", [400, 403, 408, 413, 429])
+def test_other_non_200_are_unreachable(status):
+    s = Session(Rep(status, bad_json=True))
+    with pytest.raises(OdooErreur) as e:
+        client(s).sync({})
+    assert e.value.kind == "odoo_injoignable"
+
+
+def test_ssl_error_keeps_type_name_without_token():
+    s = Session(erreur=requests.exceptions.SSLError("Bearer " + TOKEN))
+    with pytest.raises(OdooErreur) as e:
+        client(s).hello()
+    assert e.value.kind == "odoo_injoignable"
+    assert "SSLError" in str(e.value) and TOKEN not in str(e.value)
+
+
+def test_refusal_message_has_status_and_error_code():
+    s = Session(Rep(409, {"ok": False, "error": "wrong_device", "message": "Autre pointeuse"}))
+    with pytest.raises(OdooErreur) as e:
+        client(s).sync({})
+    assert e.value.kind == "odoo_refuse"
+    assert "409" in str(e.value) and "wrong_device" in str(e.value) and "Autre pointeuse" in str(e.value)

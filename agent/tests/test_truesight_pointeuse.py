@@ -180,3 +180,42 @@ def test_main_reads_stdin_writes_one_json(monkeypatch):
     out = io.StringIO()
     assert prog.main([], stdin=io.StringIO("pas du json"), stdout=out) == 2
     assert prog.main([], stdin=io.StringIO("[1]"), stdout=io.StringIO()) == 2
+
+
+def _main_avec_fake(monkeypatch, fake_cls_patch):
+    from truesight_pointeuse import lecture
+
+    f = factory()
+
+    def run_fake(req):
+        return lecture.run(req, zk_factory=f, monotonic=fixe())
+
+    monkeypatch.setattr(prog, "run", run_fake)
+    fake_cls_patch(FakeConn)
+    out = io.StringIO()
+    code = prog.main([], stdin=io.StringIO(json.dumps(REQ)), stdout=out)
+    return code, out.getvalue()
+
+
+def test_pyzk_prints_do_not_pollute_stdout(monkeypatch, capsys):
+    def patch(cls):
+        def get_users(self):
+            print("WRN: missing user data")
+            return []
+        monkeypatch.setattr(cls, "get_users", get_users)
+
+    code, texte = _main_avec_fake(monkeypatch, patch)
+    assert code == 0
+    assert json.loads(texte)["ok"] is True  # le JSON seul dans la sortie fournie
+    assert capsys.readouterr().out == ""  # le print est parti ailleurs (stderr)
+
+
+def test_non_ascii_names_roundtrip_in_ascii_output(monkeypatch):
+    def patch(cls):
+        monkeypatch.setattr(cls, "get_users", lambda self: [
+            SimpleNamespace(user_id="1", name="\u738b\u00e9")])
+
+    code, texte = _main_avec_fake(monkeypatch, patch)
+    assert code == 0
+    texte.encode("ascii")  # pur ASCII : insensible à la page de code
+    assert json.loads(texte)["users"][0]["name"] == "\u738b\u00e9"

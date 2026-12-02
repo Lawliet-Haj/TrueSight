@@ -24,8 +24,10 @@ if (Test-Path $exe) { & $exe remove | Out-Null }
 try { Stop-ScheduledTask -TaskName "TrueSight Companion" } catch {}
 try { Unregister-ScheduledTask -TaskName "TrueSight Companion" -Confirm:$false } catch {}
 
-# 3. Process residuels (compagnon / helper en session utilisateur).
+# 3. Process residuels (compagnon / helper en session utilisateur, programme de
+#    lecture des pointeuses lance par l'agent).
 Get-Process -Name "truesight-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name "truesight-pointeuse" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 
 # 4. Donnees : on retire le dossier ProgramData (config + state + logs).

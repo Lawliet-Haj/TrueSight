@@ -178,7 +178,8 @@ begin
        ses process → un nouveau process verrouille _internal\*.pyd → rollback.
     2. Arrête le service et ATTEND l'arrêt effectif.
     3. Arrête la tâche compagnon + tue les helpers résiduels (session utilisateur)
-       qui survivent à l'arrêt du service et verrouillent les .pyd.
+       et le programme de lecture des pointeuses (truesight-pointeuse), qui
+       survivent à l'arrêt du service et verrouillent les .pyd.
     4. ATTEND qu'il n'en reste aucun (handles libérés).
     Le postinstall repasse ensuite le service en start= auto + reprise sur échec. }
   ps := 'sc.exe config TrueSightAgent start= disabled | Out-Null;'
@@ -186,7 +187,8 @@ begin
       + ' for ($i=0; $i -lt 40; $i++) { $s=Get-Service TrueSightAgent -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq ''Stopped'') { break }; Start-Sleep -Milliseconds 500 };'
       + ' try { Stop-ScheduledTask -TaskName ''TrueSight Companion'' -ErrorAction SilentlyContinue } catch {};'
       + ' Get-Process truesight-agent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;'
-      + ' for ($i=0; $i -lt 40; $i++) { if (-not (Get-Process truesight-agent -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 };'
+      + ' Get-Process truesight-pointeuse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;'
+      + ' for ($i=0; $i -lt 40; $i++) { if (-not (Get-Process truesight-agent,truesight-pointeuse -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 };'
       + ' Start-Sleep -Seconds 2';
   Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -Command "' + ps + '"', '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;

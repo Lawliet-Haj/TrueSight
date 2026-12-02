@@ -136,11 +136,16 @@ function Stop-AllAgent {
     if (Get-Process -Name "truesight-agent" -ErrorAction SilentlyContinue) {
         & taskkill.exe /F /T /IM "truesight-agent.exe" | Out-Null
     }
+    # Programme de lecture des pointeuses (pointeuse\truesight-pointeuse.exe) : il
+    # peut survivre a l'arret du service et verrouiller son dossier.
+    if (Get-Process -Name "truesight-pointeuse" -ErrorAction SilentlyContinue) {
+        & taskkill.exe /F /T /IM "truesight-pointeuse.exe" | Out-Null
+    }
     for ($i = 0; $i -lt 40; $i++) {
-        if (-not (Get-Process -Name "truesight-agent" -ErrorAction SilentlyContinue)) { return $true }
+        if (-not (Get-Process -Name "truesight-agent","truesight-pointeuse" -ErrorAction SilentlyContinue)) { return $true }
         Start-Sleep -Milliseconds 500
     }
-    Log "ATTENTION : des processus truesight-agent subsistent"
+    Log "ATTENTION : des processus truesight-agent ou truesight-pointeuse subsistent"
     return $false
 }
 

@@ -1,12 +1,14 @@
 """Boucle principale de l'agent TrueSight.
 
-Trois boucles tournent en threads démon :
+Quatre boucles tournent en threads démon :
   1. heartbeat  — envoie les métriques toutes les ``heartbeat_interval`` s et
                   applique la ``config`` renvoyée par le serveur (pilotage central) ;
   2. commandes  — interroge la file toutes les ``command_poll_interval`` s,
                   exécute les commandes reçues et renvoie leurs résultats ;
   3. inventaire — envoie l'inventaire matériel + logiciel toutes les
-                  ``inventory_interval_hours`` (et une fois au démarrage).
+                  ``inventory_interval_hours`` (et une fois au démarrage) ;
+  4. pointeuses — exécute, une à la fois, les tâches de pointeuse reçues avec
+                  le battement (champ ``pointeuse_jobs``) et en rend compte.
 
 Le thread principal (run) installe le logging, configure le client, garantit
 l'enrôlement, lance les boucles et survit aux exceptions (l'agent ne crashe
@@ -28,6 +30,7 @@ import time
 from . import __version__, collectors, commands as cmd_exec, config as cfg
 from .client import ApiClient, AuthError
 from .enroll import ensure_enrolled, EnrollmentError
+from .pointeuse.worker import PointeuseWorker
 
 # Délai mini entre deux démarrages de session distante (anti-rafale si le
 # serveur re-signale la même demande sur plusieurs cycles de poll).
@@ -112,6 +115,8 @@ class AgentRunner:
         # Auto-update : une seule bascule à la fois ; cooldown par version tentée.
         self._update_lock = threading.Lock()
         self._update_in_progress = False
+        # Pointeuses : tâches reçues avec le battement, exécutées dans leur propre fil.
+        self._pointeuse_worker = PointeuseWorker(self.client)
 
     # -- Cycle de vie ---------------------------------------------------------
     def stop(self) -> None:
@@ -386,6 +391,8 @@ class AgentRunner:
                 if hb_count % _SERVICES_EVERY == 0:
                     services = collectors.collect_services()
                 hb_count += 1
+                # IP locales : le serveur ne confie une pointeuse qu'à un PC de son réseau.
+                meta["local_ipv4"] = collectors.collect_local_ipv4()
                 result = self.client.heartbeat(metrics, meta=meta, services=services)
                 if result.ok and isinstance(result.data, dict):
                     # Pilotage central des intervalles.
@@ -396,6 +403,9 @@ class AgentRunner:
                     self._maybe_start_remote_session(result.data.get("remote_session"))
                     # Signalisation auto-update (champ agent_update).
                     self._maybe_apply_update(result.data.get("agent_update"))
+                    # Pointeuses confiées à ce PC (champ pointeuse_jobs) : mises en
+                    # file, exécutées par le fil des pointeuses (ne bloque pas ici).
+                    self._pointeuse_worker.submit(result.data.get("pointeuse_jobs") or [])
                 elif not result.ok:
                     _logger.warning("Heartbeat en échec : %s", result.error)
             except AuthError:
@@ -569,12 +579,8 @@ class AgentRunner:
             self.client.close()
             return
 
-        # 2. Lancement des trois boucles en threads démon.
-        loops = [
-            ("truesight-heartbeat", self._heartbeat_loop),
-            ("truesight-commands", self._commands_loop),
-            ("truesight-inventory", self._inventory_loop),
-        ]
+        # 2. Lancement des boucles en threads démon.
+        loops = self._loops()
         for name, target in loops:
             thread = threading.Thread(target=self._guarded_loop, args=(name, target), daemon=True, name=name)
             thread.start()
@@ -590,6 +596,21 @@ class AgentRunner:
                     break
         finally:
             self._shutdown()
+
+    def _loops(self) -> list:
+        """Boucles de l'agent (nom du thread, cible). L'ordre sert à les relancer."""
+        return [
+            ("truesight-heartbeat", self._heartbeat_loop),
+            ("truesight-commands", self._commands_loop),
+            ("truesight-inventory", self._inventory_loop),
+            ("truesight-pointeuse", self._pointeuse_loop),
+        ]
+
+    # -- Boucle pointeuses ----------------------------------------------------
+    def _pointeuse_loop(self) -> None:
+        _logger.info("Boucle pointeuses démarrée.")
+        self._pointeuse_worker.run(self._stop_event)
+        _logger.info("Boucle pointeuses arrêtée.")
 
     def _guarded_loop(self, name: str, target) -> None:
         """Exécute une boucle ; journalise toute sortie inattendue."""

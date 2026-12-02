@@ -572,6 +572,35 @@ def _collect_mac_addresses() -> list:
     return macs
 
 
+def collect_local_ipv4() -> list:
+    """Adresses IPv4 locales du poste, « adresse/préfixe » (``"10.216.1.129/24"``).
+
+    Envoyées au battement : le serveur ne confie une pointeuse qu'à un PC du même
+    sous-réseau. Sans boucle locale (127.0.0.0/8) ni APIPA (169.254.0.0/16), sans
+    doublon, triées. Ne lève jamais : liste vide en cas d'erreur.
+    """
+    try:
+        import ipaddress
+        import socket
+
+        trouvees = set()
+        for _iface, addresses in psutil.net_if_addrs().items():
+            for addr in addresses:
+                if getattr(addr, "family", None) != socket.AF_INET or not addr.netmask:
+                    continue
+                try:
+                    iface = ipaddress.IPv4Interface(f"{addr.address}/{addr.netmask}")
+                except ValueError:
+                    continue
+                if iface.ip.is_loopback or iface.ip.is_link_local:
+                    continue
+                trouvees.add(iface)
+        return [str(iface) for iface in sorted(trouvees)]
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Adresses IPv4 locales illisibles : %s", exc)
+        return []
+
+
 # ============================================================================
 # 2.3 — Inventaire logiciel
 # ============================================================================

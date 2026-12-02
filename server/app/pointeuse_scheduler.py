@@ -1,8 +1,16 @@
-"""Choix du PC qui lit une pointeuse, et remise des tâches au battement.
+"""Choix du PC qui lit une pointeuse, remise des tâches, comptes rendus et bascule.
 
 À chaque battement, le serveur décide si le PC est le meilleur candidat pour
 lire une pointeuse de son emplacement, réserve la pointeuse pour lui (UPDATE
 conditionnel, identique sur SQLite et PostgreSQL) et renvoie la tâche.
+
+Le PC rend ensuite un compte rendu (``handle_report``) ; sans compte rendu à la
+fin de la réservation, la boucle de fond (``expire_leases``) la libère. Un échec
+met le PC en pause pour cette pointeuse : le candidat suivant la prend à son
+battement (« on passe au suivant »).
+
+Ordre des verrous, le même partout pour éviter tout interblocage PostgreSQL :
+la tentative d'abord, la pointeuse ensuite, l'état du PC en dernier.
 """
 from __future__ import annotations
 
@@ -15,12 +23,36 @@ from sqlalchemy import update
 
 from .extensions import db
 from .models import Agent, Pointeuse, PointeusePc, PointeuseTentative
+from .pointeuse_alerts import clear_alert, raise_alert
 from .pointeuse_crypto import SecretKeyMissing, decrypt_secret
 from .releases import parse_version
 
 ONLINE_SECONDS = 90
 LEASE_SECONDS = 240
 MIN_AGENT_VERSION = (1, 6, 0)
+
+# Pause d'un PC pour une pointeuse après un échec, selon sa nature (secondes).
+PAUSES = {"pointeuse_injoignable": 900, "odoo_injoignable": 300,
+          "pointeuse_erreur": 300, "no_report": 900}
+# 3 « pointeuse_injoignable » d'affilée sans aucune réussite : PC hors réseau, 24 h.
+OFF_NETWORK_AFTER = 3
+OFF_NETWORK_PAUSE = 86400
+# Deux échecs séparés de plus de 30 min : la période d'échec repart de zéro.
+FAILURE_GAP_SECONDS = 1800
+MEMORY_ALERT_RATIO = 0.90
+# Erreurs de réglage : pointeuse bloquée jusqu'à « Remettre en route ».
+BLOCKING_KINDS = {"pointeuse_refuse", "odoo_refuse"}
+TENTATIVES_RETENTION_DAYS = 30
+
+# Natures d'échec qu'un PC peut rendre ; toute autre valeur vaut pointeuse_erreur
+# (``no_report`` est réservé au serveur).
+_REPORTED_KINDS = {"pointeuse_injoignable", "odoo_injoignable", "pointeuse_erreur"} | BLOCKING_KINDS
+_MESSAGE_MAX = 1000
+_TEXT_MAX = 200
+_INT_MIN, _INT_MAX = -(2 ** 31), 2 ** 31 - 1  # colonnes INTEGER de PostgreSQL
+
+_GONE = {"error": "tâche introuvable"}
+_CLOSED = {"error": "tâche close ou confiée à un autre PC"}
 
 
 def aware(dt: datetime | None) -> datetime | None:
@@ -30,9 +62,252 @@ def aware(dt: datetime | None) -> datetime | None:
     return dt
 
 
+# --- Lecture défensive du compte rendu ---------------------------------------
+# Un compte rendu mal formé ne doit jamais provoquer une erreur 500 : toute
+# valeur illisible devient None.
+def _int(v) -> int | None:
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, int):
+            n = v
+        elif isinstance(v, float):
+            n = int(v)  # ValueError (NaN) / OverflowError (inf)
+        elif isinstance(v, str):
+            n = int(v.strip())
+        else:
+            return None
+    except (ValueError, OverflowError):
+        return None
+    return n if _INT_MIN <= n <= _INT_MAX else None
+
+
+def _float(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            x = float(v)
+        elif isinstance(v, str):
+            x = float(v.strip())
+        else:
+            return None
+    except (ValueError, OverflowError):
+        return None
+    return x if abs(x) < 1e9 else None  # NaN et infinis échouent à la comparaison
+
+
+def _text(v, limit: int) -> str | None:
+    """Chaîne nettoyée (sans caractère NUL, refusé par PostgreSQL), bornée."""
+    if not isinstance(v, str):
+        return None
+    return v.replace("\x00", "").strip()[:limit] or None
+
+
+def _flag(v) -> bool | None:
+    return v if isinstance(v, bool) else None
+
+
+def _error_kind(v) -> str:
+    return v if isinstance(v, str) and v in _REPORTED_KINDS else "pointeuse_erreur"
+
+
+def _pc_state(pointeuse_id: uuid.UUID, agent_id: uuid.UUID) -> PointeusePc:
+    s = db.session.get(PointeusePc, (pointeuse_id, agent_id))
+    if s is None:
+        s = PointeusePc(pointeuse_id=pointeuse_id, agent_id=agent_id,
+                        consecutive_unreachable=0)
+        db.session.add(s)
+    return s
+
+
+def _copy_device(p: Pointeuse, body: dict) -> None:
+    """Champs lus sur la pointeuse elle-même."""
+    p.serial = _text(body.get("serial"), _TEXT_MAX)
+    p.device_name = _text(body.get("device_name"), _TEXT_MAX)
+    p.firmware = _text(body.get("firmware"), _TEXT_MAX)
+    p.record_count = _int(body.get("record_count"))
+    p.record_capacity = _int(body.get("record_capacity"))
+    p.user_count = _int(body.get("user_count"))
+
+
+def _on_success(p: Pointeuse, agent_id: uuid.UUID, body: dict, now: datetime) -> None:
+    s = _pc_state(p.id, agent_id)
+    s.last_ok_at = now
+    s.consecutive_unreachable = 0
+    s.pause_until = None
+    p.holder_agent_id = agent_id
+    p.last_success_at = now
+    p.next_due_at = now + timedelta(minutes=p.interval_min)
+    p.failing_since = None
+    p.last_failure_at = None
+    _copy_device(p, body)
+    p.fingerprint = _text(body.get("fingerprint"), _TEXT_MAX)
+    p.last_clock_offset_s = _int(body.get("clock_offset_s"))
+    clear_alert(p, "echec")
+    count, cap = p.record_count, p.record_capacity
+    if cap is not None and cap > 0 and count is not None and count / cap >= MEMORY_ALERT_RATIO:
+        raise_alert(p, "memoire", round(100 * count / cap, 1),
+                    round(100 * MEMORY_ALERT_RATIO, 1), now=now)
+    else:
+        clear_alert(p, "memoire")
+
+
+def _on_failure(p: Pointeuse, agent_id: uuid.UUID | None, kind: str,
+                message: str | None, now: datetime) -> None:
+    """Échec d'une tentative (compte rendu en erreur, ou aucun compte rendu)."""
+    if agent_id is not None:
+        s = _pc_state(p.id, agent_id)
+        s.last_fail_at = now
+        s.last_fail_kind = kind
+        if kind not in BLOCKING_KINDS:  # erreur de réglage : le PC n'y est pour rien
+            pause = PAUSES[kind]
+            if kind == "pointeuse_injoignable":
+                s.consecutive_unreachable += 1
+                if s.consecutive_unreachable >= OFF_NETWORK_AFTER and s.last_ok_at is None:
+                    pause = OFF_NETWORK_PAUSE
+            s.pause_until = now + timedelta(seconds=pause)
+    if kind in BLOCKING_KINDS:
+        p.blocked = True
+        p.blocked_message = message
+        raise_alert(p, "reglage", kind, None, now=now)
+    p.next_due_at = now
+    last = aware(p.last_failure_at)
+    if (p.failing_since is None or last is None
+            or (now - last).total_seconds() > FAILURE_GAP_SECONDS):
+        p.failing_since = now
+    p.last_failure_at = now
+    failing_for = now - aware(p.failing_since)
+    if failing_for >= timedelta(minutes=p.alert_after_min):
+        raise_alert(p, "echec", int(failing_for.total_seconds() // 60),
+                    p.alert_after_min, now=now)
+
+
+def handle_report(agent: Agent, job_id: uuid.UUID, body: dict,
+                  now: datetime) -> tuple[dict, int]:
+    """Compte rendu d'une tâche par le PC qui l'a reçue.
+
+    404 : tâche ou pointeuse inconnue ; 409 : tâche d'un autre PC ou déjà close
+    (rejeu, compte rendu tardif après la reprise par un autre PC). Dans ces cas,
+    rien n'est modifié.
+    """
+    t = db.session.get(PointeuseTentative, job_id)
+    if t is None:
+        return dict(_GONE), 404
+    if t.agent_id != agent.id:
+        return dict(_CLOSED), 409
+    p = db.session.get(Pointeuse, t.pointeuse_id)
+    if p is None:  # pointeuse supprimée (la cascade n'est pas forcée sous SQLite)
+        return dict(_GONE), 404
+    is_test = t.kind == "test"
+    ok = body.get("ok") is True
+    kind = None if ok else _error_kind(body.get("error_kind"))
+    message = _text(body.get("message"), _MESSAGE_MAX)
+
+    # Clôture conditionnelle (encore « running ») : face à expire_leases ou à un
+    # rejeu, un seul gagnant.
+    closed = db.session.execute(
+        update(PointeuseTentative)
+        .where(PointeuseTentative.id == job_id,
+               PointeuseTentative.status == "running")
+        .values(status="ok" if ok else "error", error_kind=kind, message=message,
+                finished_at=now,
+                sent=_int(body.get("sent")), created=_int(body.get("created")),
+                already=_int(body.get("already")), anomalies=_int(body.get("anomalies")),
+                bad_clock=_int(body.get("bad_clock")),
+                clock_offset_s=_int(body.get("clock_offset_s")),
+                clock_set=_flag(body.get("clock_set")),
+                full_resend=_flag(body.get("full_resend")),
+                record_count=_int(body.get("record_count")),
+                duration_s=_float(body.get("duration_s")))
+    ).rowcount
+    # Ne libère que SA réservation, jamais celle d'un autre PC.
+    released = db.session.execute(
+        update(Pointeuse)
+        .where(Pointeuse.id == p.id, Pointeuse.lease_job_id == job_id)
+        .values(lease_agent_id=None, lease_until=None, lease_job_id=None)
+    ).rowcount
+    if closed != 1 or released != 1:
+        db.session.rollback()
+        return dict(_CLOSED), 409
+
+    if ok and is_test:
+        _copy_device(p, body)  # ni titulaire, ni prochaine synchro
+    elif ok:
+        _on_success(p, agent.id, body, now)
+    else:
+        _on_failure(p, agent.id, kind, message, now)
+    db.session.commit()
+    return {"ok": True}, 200
+
+
 def expire_leases(now: datetime) -> int:
-    """Libère les réservations échues. Stub : la tâche 4 l'implémente."""
-    return 0
+    """Libère les réservations dépassées ; renvoie leur nombre.
+
+    Tentative encore en cours = aucun compte rendu : ``no_report``, pause du PC,
+    échec enregistré, pointeuse due tout de suite. Valide ses écritures (le
+    battement peut annuler sa transaction ensuite).
+    """
+    expired = (
+        db.session.query(Pointeuse.id, Pointeuse.lease_job_id, Pointeuse.lease_agent_id)
+        .filter(Pointeuse.lease_until.isnot(None), Pointeuse.lease_until < now)
+        .all()
+    )
+    count = 0
+    for pid, job_id, agent_id in expired:
+        closed = db.session.execute(
+            update(PointeuseTentative)
+            .where(PointeuseTentative.id == job_id, PointeuseTentative.status == "running")
+            .values(status="no_report", error_kind="no_report", finished_at=now)
+        ).rowcount
+        count += db.session.execute(
+            update(Pointeuse)
+            .where(Pointeuse.id == pid, Pointeuse.lease_job_id == job_id)
+            .values(lease_agent_id=None, lease_until=None, lease_job_id=None)
+        ).rowcount
+        if closed == 1:  # sinon un compte rendu l'a déjà close : rien à reprocher au PC
+            _on_failure(db.session.get(Pointeuse, pid), agent_id, "no_report", None, now)
+        db.session.commit()
+    return count
+
+
+def refresh_waiting(now: datetime) -> None:
+    """« En attente d'un PC » : posé pour une pointeuse due sans candidat, effacé sinon.
+
+    Jamais d'alerte : le PC n'est qu'un transport, la pointeuse garde tout.
+    """
+    for p in db.session.query(Pointeuse).all():
+        waiting = is_due(p, now) and not candidates(p, now)
+        if waiting and p.waiting_since is None:
+            p.waiting_since = now
+        elif not waiting and p.waiting_since is not None:
+            p.waiting_since = None
+    db.session.commit()
+
+
+def state_of(p: Pointeuse, now: datetime) -> str:
+    """État affiché : inactive, bloquee, echec, attente ou a_jour (dans cet ordre)."""
+    if not p.active:
+        return "inactive"
+    if p.blocked:
+        return "bloquee"
+    if p.failing_since is not None:
+        return "echec"
+    if p.waiting_since is not None:
+        return "attente"
+    return "a_jour"
+
+
+def purge_tentatives(now: datetime) -> int:
+    """Supprime les tentatives de plus de 30 jours ; renvoie leur nombre."""
+    cutoff = now - timedelta(days=TENTATIVES_RETENTION_DAYS)
+    deleted = (
+        db.session.query(PointeuseTentative)
+        .filter(PointeuseTentative.started_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    db.session.commit()
+    return deleted
 
 
 def _on_network(agent: Agent, ip: str | None) -> bool:

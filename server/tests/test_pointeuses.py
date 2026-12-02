@@ -371,3 +371,760 @@ def test_scheduler_failure_keeps_heartbeat_ok(client, app, two_pcs, monkeypatch)
 
     monkeypatch.setattr(api_agent, "jobs_for_agent", boom)
     assert "pointeuse_jobs" not in two_pcs[2]("A-PC")
+
+
+# --- Tâche 4 : comptes rendus, bascule et alertes -------------------------
+class _Clock:
+    """Heure du serveur pilotée par le test (battements et comptes rendus)."""
+
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, **kw):
+        from datetime import timedelta
+
+        self.t = self.t + timedelta(**kw)
+        return self.t
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    from app import api_agent
+    from app.models import utcnow
+
+    c = _Clock(utcnow().replace(microsecond=0))
+    monkeypatch.setattr(api_agent, "utcnow", c)
+    return c
+
+
+@pytest.fixture()
+def n8n(monkeypatch):
+    """Notifications n8n reçues (type, nom, agent_id, valeur, seuil)."""
+    from app import alerts
+
+    calls = []
+
+    def fake(app, alert_type, hostname, agent_id, value, threshold):
+        calls.append((alert_type, hostname, agent_id, value, threshold))
+        return True
+
+    monkeypatch.setattr(alerts, "_notify_n8n", fake)
+    return calls
+
+
+class _Duo:
+    """Deux PC (A-PC, B-PC) sur le réseau d'une pointeuse « Entrée »."""
+
+    def __init__(self, client, pid, pcs):
+        self.client, self.pid, self.pcs = client, pid, pcs
+
+    def aid(self, name):
+        import uuid as _u
+
+        return _u.UUID(self.pcs[name][0])
+
+    def hb(self, name):
+        aid, tok = self.pcs[name]
+        return _hb(self.client, aid, tok, ["10.216.1.30/24"], hostname=name)
+
+    def job(self, name):
+        jobs = self.hb(name).get("pointeuse_jobs") or []
+        return jobs[0] if jobs else None
+
+    def report(self, name, job_id, body=None, raw=None):
+        aid, tok = self.pcs[name]
+        url = f"/api/v1/agents/{aid}/pointeuse-jobs/{job_id}"
+        if raw is not None:
+            return self.client.post(url, headers=_auth(tok), data=raw,
+                                    content_type="application/json")
+        return self.client.post(url, headers=_auth(tok), json=body)
+
+    # Lectures : à appeler dans un app_context.
+    def p(self):
+        from app.models import Pointeuse
+
+        return db.session.get(Pointeuse, self.pid)
+
+    def pc(self, name):
+        from app.models import PointeusePc
+
+        return db.session.get(PointeusePc, (self.pid, self.aid(name)))
+
+    def tentative(self, job_id):
+        import uuid as _u
+        from app.models import PointeuseTentative
+
+        return db.session.get(PointeuseTentative, _u.UUID(str(job_id)))
+
+
+@pytest.fixture()
+def duo(client, app, clock):
+    with app.app_context():
+        site = _site()
+    pcs = {n: _agent_online(client, app, site, ["10.216.1.30/24"], hostname=n)
+           for n in ("A-PC", "B-PC")}
+    pid = _pointeuse(app, site)
+    return _Duo(client, pid, pcs)
+
+
+OK_REPORT = {
+    "ok": True, "error_kind": None, "message": None,
+    "serial": "CJDE2023", "device_name": "X628-C", "firmware": "Ver 6.60",
+    "record_count": 70525, "record_capacity": 100000, "user_count": 42,
+    "fingerprint": "ab" * 32, "full_resend": False, "sent": 12, "created": 10,
+    "already": 2, "anomalies": 0, "bad_clock": 0, "clock_offset_s": -3,
+    "clock_set": False, "duration_s": 4.5,
+}
+
+
+def _err(kind, message="échec"):
+    return {"ok": False, "error_kind": kind, "message": message}
+
+
+def test_success_sets_holder_and_next_due(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    job = duo.job("A-PC")
+    t = clock.advance(seconds=20)
+    r = duo.report("A-PC", job["job_id"], OK_REPORT)
+    assert r.status_code == 200 and r.get_json() == {"ok": True}
+    with app.app_context():
+        p = duo.p()
+        assert p.holder_agent_id == duo.aid("A-PC")
+        assert aware(p.next_due_at) == t + timedelta(minutes=5)
+        assert aware(p.last_success_at) == t
+        assert p.lease_until is None and p.lease_job_id is None and p.lease_agent_id is None
+        assert (p.serial, p.device_name, p.firmware) == ("CJDE2023", "X628-C", "Ver 6.60")
+        assert (p.record_count, p.record_capacity, p.user_count) == (70525, 100000, 42)
+        assert p.fingerprint == "ab" * 32 and p.last_clock_offset_s == -3
+        assert aware(duo.pc("A-PC").last_ok_at) == t
+        tt = duo.tentative(job["job_id"])
+        assert tt.status == "ok" and tt.error_kind is None and aware(tt.finished_at) == t
+        assert (tt.sent, tt.created, tt.already, tt.anomalies, tt.bad_clock) == (12, 10, 2, 0, 0)
+        assert (tt.clock_offset_s, tt.clock_set, tt.full_resend) == (-3, False, False)
+        assert tt.record_count == 70525 and float(tt.duration_s) == 4.5
+    clock.advance(minutes=1)
+    assert duo.job("A-PC") is None  # pas due avant l'intervalle
+
+
+def test_test_job_success_copies_device_fields_only(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    due = clock() + timedelta(hours=1)
+    with app.app_context():
+        p = duo.p()
+        p.test_requested = True
+        p.next_due_at = due
+        db.session.commit()
+    job = duo.job("A-PC")
+    assert job["kind"] == "test"
+    r = duo.report("A-PC", job["job_id"], {
+        "ok": True, "serial": "S1", "device_name": "X628-C", "firmware": "Ver 6.60",
+        "record_count": 70525, "record_capacity": 100000, "user_count": 42,
+        "fingerprint": "ff" * 32, "clock_offset_s": 7})
+    assert r.status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert (p.serial, p.device_name, p.firmware) == ("S1", "X628-C", "Ver 6.60")
+        assert (p.record_count, p.record_capacity, p.user_count) == (70525, 100000, 42)
+        assert p.holder_agent_id is None and p.last_success_at is None
+        assert aware(p.next_due_at) == due
+        assert p.fingerprint is None and p.last_clock_offset_s is None
+        assert p.lease_until is None
+        assert duo.pc("A-PC") is None
+        assert duo.tentative(job["job_id"]).status == "ok"
+
+
+def test_unreachable_pauses_pc_and_next_takes_over(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    job = duo.job("A-PC")
+    t = clock.advance(seconds=15)
+    assert duo.report("A-PC", job["job_id"], _err("pointeuse_injoignable")).status_code == 200
+    with app.app_context():
+        s = duo.pc("A-PC")
+        assert aware(s.pause_until) == t + timedelta(minutes=15)
+        assert s.consecutive_unreachable == 1
+        assert s.last_fail_kind == "pointeuse_injoignable" and aware(s.last_fail_at) == t
+        p = duo.p()
+        assert aware(p.next_due_at) == t
+        assert p.lease_until is None and p.lease_job_id is None and p.holder_agent_id is None
+        tt = duo.tentative(job["job_id"])
+        assert (tt.status, tt.error_kind, tt.message) == ("error", "pointeuse_injoignable", "échec")
+        assert aware(tt.finished_at) == t
+    clock.advance(seconds=10)
+    assert duo.job("A-PC") is None  # en pause : sinon premier candidat (ordre des noms)
+    nxt = duo.job("B-PC")
+    assert nxt is not None and nxt["job_id"] != job["job_id"]
+
+
+@pytest.mark.parametrize("kind", ["odoo_injoignable", "pointeuse_erreur"])
+def test_transient_errors_pause_five_minutes(app, duo, clock, kind):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    job = duo.job("A-PC")
+    t = clock()
+    duo.report("A-PC", job["job_id"], _err(kind))
+    with app.app_context():
+        s = duo.pc("A-PC")
+        assert aware(s.pause_until) == t + timedelta(minutes=5)
+        assert s.consecutive_unreachable == 0 and s.last_fail_kind == kind
+
+
+def test_three_unreachable_without_success_is_off_network(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    pauses = []
+    for _ in range(3):
+        job = duo.job("A-PC")
+        assert job is not None
+        t = clock()
+        duo.report("A-PC", job["job_id"], _err("pointeuse_injoignable"))
+        with app.app_context():
+            pauses.append(aware(duo.pc("A-PC").pause_until) - t)
+        clock.advance(minutes=16)
+    assert pauses == [timedelta(minutes=15), timedelta(minutes=15), timedelta(hours=24)]
+
+
+def test_unreachable_after_a_success_stays_15_min(app, duo, clock):
+    from datetime import timedelta
+    from app.models import PointeusePc
+    from app.pointeuse_scheduler import aware
+
+    with app.app_context():
+        db.session.add(PointeusePc(pointeuse_id=duo.pid, agent_id=duo.aid("A-PC"),
+                                   last_ok_at=clock() - timedelta(days=1),
+                                   consecutive_unreachable=2))
+        db.session.commit()
+    job = duo.job("A-PC")
+    t = clock()
+    duo.report("A-PC", job["job_id"], _err("pointeuse_injoignable"))
+    with app.app_context():
+        s = duo.pc("A-PC")
+        assert s.consecutive_unreachable == 3
+        assert aware(s.pause_until) == t + timedelta(minutes=15)
+
+
+def test_no_report_expires_lease_and_next_takes_over(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware, expire_leases
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        until = aware(duo.p().lease_until)
+        assert until == clock() + timedelta(seconds=240)
+        assert expire_leases(until) == 0  # pas encore dépassée
+        t = until + timedelta(seconds=1)
+        assert expire_leases(t) == 1
+    with app.app_context():  # nouvelle session : les écritures sont validées
+        p = duo.p()
+        assert p.lease_until is None and p.lease_job_id is None and p.lease_agent_id is None
+        assert aware(p.next_due_at) == t
+        assert aware(p.failing_since) == t and aware(p.last_failure_at) == t
+        tt = duo.tentative(job["job_id"])
+        assert (tt.status, tt.error_kind) == ("no_report", "no_report")
+        assert aware(tt.finished_at) == t
+        s = duo.pc("A-PC")
+        assert aware(s.pause_until) == t + timedelta(minutes=15)
+        assert s.last_fail_kind == "no_report" and s.consecutive_unreachable == 0
+        assert expire_leases(t) == 0
+    clock.t = t
+    assert duo.job("A-PC") is None
+    assert duo.job("B-PC") is not None
+
+
+def test_expired_lease_of_closed_tentative_is_released_without_failure(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware, expire_leases
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        # Tentative déjà close (compte rendu gagnant) mais réservation encore là.
+        duo.tentative(job["job_id"]).status = "ok"
+        db.session.commit()
+        t = aware(duo.p().lease_until) + timedelta(seconds=1)
+        assert expire_leases(t) == 1
+        p = duo.p()
+        assert p.lease_until is None and p.lease_job_id is None
+        assert p.failing_since is None
+        assert duo.pc("A-PC") is None
+        assert duo.tentative(job["job_id"]).status == "ok"
+
+
+@pytest.mark.parametrize("kind", ["odoo_refuse", "pointeuse_refuse"])
+def test_blocking_kind_blocks_and_alerts(app, duo, clock, n8n, kind):
+    from app.pointeuse_scheduler import aware, state_of
+
+    job = duo.job("A-PC")
+    t = clock.advance(seconds=5)
+    assert duo.report("A-PC", job["job_id"], _err(kind, "HTTP 401")).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.blocked is True and p.blocked_message == "HTTP 401"
+        assert aware(p.alert_blocked_at) == t and state_of(p, t) == "bloquee"
+        assert p.lease_until is None
+        s = duo.pc("A-PC")
+        assert s.pause_until is None and s.last_fail_kind == kind
+    assert n8n == [("pointeuse_reglage", "Entrée", None, kind, None)]
+    clock.advance(minutes=10)
+    assert duo.job("A-PC") is None and duo.job("B-PC") is None
+    assert len(n8n) == 1
+
+
+def test_failure_alert_after_one_hour_of_real_attempts(app, duo, clock, n8n):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    t0 = clock()
+    for k in range(5):  # t0, +15, +30, +45, +60 min
+        clock.t = t0 + timedelta(minutes=15 * k)
+        job = duo.job("A-PC")
+        assert job is not None, k
+        duo.report("A-PC", job["job_id"], _err("odoo_injoignable"))
+        expected = [] if k < 4 else [("pointeuse_echec", "Entrée", None, 60, 60)]
+        assert n8n == expected, k
+    with app.app_context():
+        p = duo.p()
+        assert aware(p.failing_since) == t0
+        assert aware(p.alert_failure_at) == t0 + timedelta(minutes=60)
+    clock.advance(minutes=15)
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], _err("odoo_injoignable"))
+    assert len(n8n) == 1  # une seule fois
+
+
+def test_failure_period_restarts_after_30_min_gap(app, duo, clock, n8n):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    evening = (clock() + timedelta(days=1)).replace(hour=18, minute=0, second=0)
+    morning = evening + timedelta(hours=14)  # le lendemain, 08:00
+    for t in (evening, morning, morning + timedelta(minutes=30)):
+        clock.t = t
+        job = duo.job("A-PC")
+        assert job is not None, t
+        duo.report("A-PC", job["job_id"], _err("pointeuse_erreur"))
+    with app.app_context():
+        p = duo.p()
+        # 14 h sans essai : la période repart ; 30 min tout juste : elle continue.
+        assert aware(p.failing_since) == morning
+        assert aware(p.last_failure_at) == morning + timedelta(minutes=30)
+        assert p.alert_failure_at is None
+    assert n8n == []
+
+
+def test_success_clears_failure_alert(app, duo, clock):
+    from datetime import timedelta
+    from app.models import PointeusePc
+    from app.pointeuse_scheduler import state_of
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        p = duo.p()
+        p.failing_since = clock() - timedelta(hours=2)
+        p.last_failure_at = clock() - timedelta(minutes=10)
+        p.alert_failure_at = clock() - timedelta(hours=1)
+        db.session.add(PointeusePc(pointeuse_id=duo.pid, agent_id=duo.aid("A-PC"),
+                                   consecutive_unreachable=2,
+                                   pause_until=clock() + timedelta(minutes=10)))
+        db.session.commit()
+    assert duo.report("A-PC", job["job_id"], OK_REPORT).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert p.alert_failure_at is None
+        assert p.failing_since is None and p.last_failure_at is None
+        s = duo.pc("A-PC")
+        assert s.consecutive_unreachable == 0 and s.pause_until is None
+        assert state_of(p, clock()) == "a_jour"
+
+
+def test_memory_alert_at_90_percent(app, duo, clock, n8n):
+    from app.pointeuse_scheduler import aware
+
+    t = clock()
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], {**OK_REPORT, "record_count": 90000,
+                                       "record_capacity": 100000})
+    assert n8n == [("pointeuse_memoire", "Entrée", None, 90.0, 90.0)]
+    with app.app_context():
+        assert aware(duo.p().alert_memory_at) == t
+    clock.advance(minutes=5)
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], {**OK_REPORT, "record_count": 95000})
+    assert len(n8n) == 1  # toujours pleine : pas de deuxième envoi
+    clock.advance(minutes=5)
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], {**OK_REPORT, "record_count": 89999})
+    with app.app_context():
+        assert duo.p().alert_memory_at is None
+    assert len(n8n) == 1
+
+
+
+@pytest.mark.parametrize("count,cap", [(None, 100000), (90000, 0), (90000, None)])
+def test_memory_check_tolerates_missing_numbers(app, duo, clock, n8n, count, cap):
+    job = duo.job("A-PC")
+    r = duo.report("A-PC", job["job_id"], {**OK_REPORT, "record_count": count,
+                                           "record_capacity": cap})
+    assert r.status_code == 200
+    with app.app_context():
+        assert duo.p().alert_memory_at is None
+    assert n8n == []
+
+
+def test_expired_lease_of_deleted_agent(app, duo, clock):
+    from datetime import timedelta
+    from app.models import PointeusePc
+    from app.pointeuse_scheduler import aware, expire_leases
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        p = duo.p()
+        p.lease_agent_id = None  # agent supprimé : ON DELETE SET NULL
+        db.session.commit()
+        t = aware(p.lease_until) + timedelta(seconds=1)
+        assert expire_leases(t) == 1
+        assert duo.tentative(job["job_id"]).status == "no_report"
+        assert aware(duo.p().failing_since) == t
+        assert db.session.query(PointeusePc).count() == 0
+
+
+@pytest.mark.parametrize("field", ["failing_since", "last_failure_at"])
+def test_failure_with_half_set_failure_period_restarts_it(app, duo, clock, field):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        # Période d'échec à moitié renseignée (saisie à la main) : pas d'erreur 500.
+        setattr(duo.p(), field, clock() - timedelta(minutes=5))
+        db.session.commit()
+    t = clock.advance(seconds=10)
+    assert duo.report("A-PC", job["job_id"], _err("pointeuse_erreur")).status_code == 200
+    with app.app_context():
+        p = duo.p()
+        assert aware(p.failing_since) == t and aware(p.last_failure_at) == t
+
+def test_report_unknown_job_404_foreign_or_closed_409(app, duo, clock):
+    import uuid as _u
+
+    job = duo.job("A-PC")
+    r = duo.report("A-PC", str(_u.uuid4()), OK_REPORT)
+    assert r.status_code == 404 and r.get_json() == {"error": "tâche introuvable"}
+    r = duo.report("A-PC", "pas-un-uuid", OK_REPORT)
+    assert r.status_code == 404 and r.get_json() == {"error": "tâche introuvable"}
+    # Tâche d'un autre PC : refusée, rien ne bouge.
+    r = duo.report("B-PC", job["job_id"], OK_REPORT)
+    assert r.status_code == 409 and "error" in r.get_json()
+    # Corps qui n'est pas un objet JSON : 400, rien ne bouge.
+    r = duo.report("A-PC", job["job_id"], raw="[1, 2]")
+    assert r.status_code == 400 and "error" in r.get_json()
+    with app.app_context():
+        assert duo.tentative(job["job_id"]).status == "running"
+        p = duo.p()
+        assert p.lease_job_id == _u.UUID(job["job_id"]) and p.holder_agent_id is None
+        assert duo.pc("B-PC") is None and duo.pc("A-PC") is None
+    assert duo.report("A-PC", job["job_id"], OK_REPORT).status_code == 200
+    # Rejeu (ou compte rendu après clôture) : 409, rien ne bouge.
+    r = duo.report("A-PC", job["job_id"], _err("pointeuse_injoignable"))
+    assert r.status_code == 409
+    with app.app_context():
+        tt = duo.tentative(job["job_id"])
+        assert tt.status == "ok" and tt.error_kind is None
+        s = duo.pc("A-PC")
+        assert s.pause_until is None and s.consecutive_unreachable == 0
+        assert duo.p().failing_since is None
+
+
+def test_report_after_pointeuse_deleted_404(app, duo, clock):
+    from app.models import PointeusePc
+
+    job = duo.job("A-PC")
+    with app.app_context():
+        db.session.delete(duo.p())
+        db.session.commit()
+        # SQLite ne force pas la cascade : la tentative reste, le garde est exercé.
+        assert duo.tentative(job["job_id"]) is not None
+    r = duo.report("A-PC", job["job_id"], OK_REPORT)
+    assert r.status_code == 404 and r.get_json() == {"error": "tâche introuvable"}
+    with app.app_context():
+        assert duo.tentative(job["job_id"]).status == "running"
+        assert db.session.query(PointeusePc).count() == 0
+
+
+def _pointeuse_snapshot(p):
+    return {c: getattr(p, c) for c in (
+        "lease_agent_id", "lease_until", "lease_job_id", "holder_agent_id", "next_due_at",
+        "last_success_at", "failing_since", "last_failure_at", "serial", "record_count",
+        "blocked", "alert_failure_at", "alert_memory_at")}
+
+
+def _pc_snapshot(s):
+    return (s.pause_until, s.last_ok_at, s.consecutive_unreachable,
+            s.last_fail_kind, s.last_fail_at)
+
+
+def test_late_report_after_takeover_does_not_touch_new_lease(app, duo, clock):
+    import uuid as _u
+
+    j1 = duo.job("A-PC")
+    clock.advance(seconds=241)
+    assert duo.job("A-PC") is None  # réservation expirée à ce battement : A en pause
+    j2 = duo.job("B-PC")
+    assert j2 is not None
+    with app.app_context():
+        before_p = _pointeuse_snapshot(duo.p())
+        before_a = _pc_snapshot(duo.pc("A-PC"))
+        assert before_p["lease_job_id"] == _u.UUID(j2["job_id"])
+    clock.advance(seconds=5)
+    for body in (OK_REPORT, _err("pointeuse_injoignable")):
+        assert duo.report("A-PC", j1["job_id"], body).status_code == 409
+    with app.app_context():
+        assert _pointeuse_snapshot(duo.p()) == before_p
+        assert _pc_snapshot(duo.pc("A-PC")) == before_a
+        assert duo.tentative(j1["job_id"]).status == "no_report"
+        assert duo.tentative(j2["job_id"]).status == "running"
+    assert duo.report("B-PC", j2["job_id"], OK_REPORT).status_code == 200
+    with app.app_context():
+        assert duo.p().holder_agent_id == duo.aid("B-PC")
+
+
+def test_report_never_releases_another_jobs_lease(app, duo, clock):
+    import uuid as _u
+
+    j1 = duo.job("A-PC")
+    clock.advance(seconds=241)
+    duo.job("A-PC")
+    j2 = duo.job("B-PC")
+    with app.app_context():
+        # État incohérent forcé : l'ancienne tentative se dit encore en cours.
+        duo.tentative(j1["job_id"]).status = "running"
+        db.session.commit()
+        before_p = _pointeuse_snapshot(duo.p())
+    assert duo.report("A-PC", j1["job_id"], OK_REPORT).status_code == 409
+    with app.app_context():
+        assert _pointeuse_snapshot(duo.p()) == before_p
+        assert duo.p().lease_job_id == _u.UUID(j2["job_id"])
+        assert duo.tentative(j1["job_id"]).status == "running"
+
+
+def test_report_racing_expiry_answers_409(app, duo, clock):
+    import uuid as _u
+    from sqlalchemy import update
+    from app.models import Agent, PointeuseTentative
+    from app.pointeuse_scheduler import handle_report
+
+    job = duo.job("A-PC")
+    jid = _u.UUID(job["job_id"])
+    with app.app_context():
+        agent = db.session.get(Agent, duo.aid("A-PC"))
+        db.session.get(PointeuseTentative, jid)  # lue « running »…
+        # … puis close par la boucle de fond avant l'écriture du compte rendu.
+        db.session.execute(
+            update(PointeuseTentative).where(PointeuseTentative.id == jid)
+            .values(status="no_report").execution_options(synchronize_session=False))
+        _, code = handle_report(agent, jid, dict(OK_REPORT), clock())
+        assert code == 409
+        db.session.commit()  # une validation ultérieure n'écrit rien
+    with app.app_context():
+        p = duo.p()
+        assert p.holder_agent_id is None and p.lease_job_id == jid
+        assert duo.pc("A-PC") is None
+
+
+def test_malformed_report_is_coerced_not_500(app, duo, clock):
+    from datetime import timedelta
+    from app.pointeuse_scheduler import aware
+
+    job = duo.job("A-PC")
+    t = clock()
+    raw = ('{"ok": "true", "error_kind": {"x": 1}, "message": ["liste"], "sent": "abc", '
+           '"record_count": 99999999999, "duration_s": NaN, "clock_set": "oui", '
+           '"anomalies": true, "inconnu": 1}')
+    r = duo.report("A-PC", job["job_id"], raw=raw)
+    assert r.status_code == 200
+    with app.app_context():
+        tt = duo.tentative(job["job_id"])
+        assert tt.status == "error" and tt.error_kind == "pointeuse_erreur"
+        assert tt.message is None and tt.sent is None and tt.record_count is None
+        assert tt.duration_s is None and tt.clock_set is None and tt.anomalies is None
+        assert aware(duo.pc("A-PC").pause_until) == t + timedelta(minutes=5)
+
+
+
+def test_float_coercion_rejects_non_finite():
+    # SQLite range NaN en NULL ; PostgreSQL le garderait dans duration_s (numeric).
+    from app.pointeuse_scheduler import _float
+
+    assert _float(float("nan")) is None and _float(float("inf")) is None
+    assert _float(1e12) is None and _float(True) is None
+    assert _float("4.5") == 4.5 and _float(3) == 3.0 and _float("abc") is None
+
+def test_unknown_error_kind_counts_as_pointeuse_erreur(app, duo, clock):
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], _err("no_report"))  # nature réservée au serveur
+    with app.app_context():
+        assert duo.tentative(job["job_id"]).error_kind == "pointeuse_erreur"
+        assert duo.pc("A-PC").consecutive_unreachable == 0
+
+
+def test_success_report_numbers_and_text_cleaned(app, duo, clock):
+    job = duo.job("A-PC")
+    duo.report("A-PC", job["job_id"], {
+        **OK_REPORT, "sent": 3.0, "record_count": "70525", "record_capacity": True,
+        "serial": "  CJDE\u00002023  ", "message": "x" * 5000})
+    with app.app_context():
+        p = duo.p()
+        assert p.record_count == 70525 and p.record_capacity is None
+        assert p.serial == "CJDE2023"
+        tt = duo.tentative(job["job_id"])
+        assert tt.sent == 3 and len(tt.message) == 1000
+
+
+def test_raise_alert_once_and_clear(app, n8n):
+    from datetime import timedelta
+    from app.models import Pointeuse, utcnow
+    from app.pointeuse_alerts import clear_alert, raise_alert
+    from app.pointeuse_scheduler import aware
+
+    with app.app_context():
+        p = Pointeuse(name="Sortie", site_id=_site())
+        db.session.add(p)
+        db.session.commit()
+        t = utcnow()
+        raise_alert(p, "memoire", 91.0, 90.0, now=t)
+        raise_alert(p, "memoire", 92.0, 90.0, now=t + timedelta(minutes=1))
+        assert aware(p.alert_memory_at) == t
+        clear_alert(p, "memoire")
+        assert p.alert_memory_at is None
+        raise_alert(p, "memoire", 93.0, 90.0)
+        assert p.alert_memory_at is not None
+    assert n8n == [("pointeuse_memoire", "Sortie", None, 91.0, 90.0),
+                   ("pointeuse_memoire", "Sortie", None, 93.0, 90.0)]
+
+
+def test_waiting_since_set_without_candidate_and_no_alert(app, n8n):
+    from datetime import timedelta
+    from app.models import Pointeuse, utcnow
+    from app.pointeuse_scheduler import aware, expire_leases, refresh_waiting, state_of
+
+    with app.app_context():
+        site = _site()
+    pid = _pointeuse(app, site)
+    t0 = utcnow()
+    later = t0 + timedelta(days=3)
+    with app.app_context():
+        refresh_waiting(t0)
+    with app.app_context():  # nouvelle session : l'écriture est validée
+        assert aware(db.session.get(Pointeuse, pid).waiting_since) == t0
+        expire_leases(later)
+        refresh_waiting(later)
+        p = db.session.get(Pointeuse, pid)
+        assert aware(p.waiting_since) == t0  # le début de l'attente est gardé
+        assert state_of(p, later) == "attente"
+        # Plus due (synchro faite ailleurs) : l'attente s'efface.
+        p.next_due_at = later + timedelta(minutes=5)
+        db.session.commit()
+        refresh_waiting(later)
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).waiting_since is None
+    assert n8n == []
+
+
+def test_due_pointeuse_with_candidate_is_not_waiting(app):
+    from app.models import Agent, Pointeuse, utcnow
+    from app.pointeuse_scheduler import refresh_waiting
+
+    t0 = utcnow()
+    with app.app_context():
+        site = _site()
+        db.session.add(Agent(machine_id="M-X", hostname="X", token_hash="x", site_id=site,
+                             agent_version="1.6.0", local_ipv4=["10.216.1.30/24"],
+                             last_seen_at=t0))
+        db.session.commit()
+    pid = _pointeuse(app, site)
+    with app.app_context():
+        refresh_waiting(t0)
+        assert db.session.get(Pointeuse, pid).waiting_since is None
+
+
+def test_state_of_priorities(app):
+    from app.models import Pointeuse, utcnow
+    from app.pointeuse_scheduler import state_of
+
+    now = utcnow()
+
+    def mk(active=True, blocked=False, **kw):
+        return Pointeuse(name="x", active=active, blocked=blocked, **kw)
+
+    both = {"failing_since": now, "waiting_since": now}
+    assert state_of(mk(active=False, blocked=True, **both), now) == "inactive"
+    assert state_of(mk(blocked=True, **both), now) == "bloquee"
+    assert state_of(mk(**both), now) == "echec"
+    assert state_of(mk(waiting_since=now), now) == "attente"
+    assert state_of(mk(), now) == "a_jour"
+
+
+def test_purge_tentatives_older_than_30_days(app):
+    from datetime import timedelta
+    from app.models import Pointeuse, PointeuseTentative, utcnow
+    from app.pointeuse_scheduler import purge_tentatives
+
+    now = utcnow()
+    with app.app_context():
+        p = Pointeuse(name="x", site_id=_site())
+        db.session.add(p)
+        db.session.flush()
+        old = PointeuseTentative(pointeuse_id=p.id, status="ok",
+                                 started_at=now - timedelta(days=31))
+        recent = PointeuseTentative(pointeuse_id=p.id, status="ok",
+                                    started_at=now - timedelta(days=29))
+        db.session.add_all([old, recent])
+        db.session.commit()
+        recent_id = recent.id
+        assert purge_tentatives(now) == 1
+    with app.app_context():
+        assert [t.id for t in db.session.query(PointeuseTentative).all()] == [recent_id]
+
+
+def test_background_loop_runs_pointeuse_jobs(app, monkeypatch):
+    from types import SimpleNamespace
+    from app import tasks
+
+    class _Stop(Exception):
+        pass
+
+    def stop(_seconds):
+        raise _Stop
+
+    calls = []
+    monkeypatch.setattr(tasks, "time", SimpleNamespace(monotonic=lambda: 1e7, sleep=stop))
+    monkeypatch.setattr(tasks, "expire_lost_commands", lambda: None)
+    monkeypatch.setattr(tasks, "evaluate_all", lambda app: None)
+    monkeypatch.setattr(tasks, "_purge_metrics", lambda app: None)
+    monkeypatch.setattr(tasks, "_ping_watchdog", lambda app: None)
+    monkeypatch.setattr(tasks, "expire_leases", lambda now: calls.append("expire"))
+    monkeypatch.setattr(tasks, "refresh_waiting", lambda now: calls.append("waiting"))
+    monkeypatch.setattr(tasks, "purge_tentatives", lambda now: calls.append("purge"))
+    with pytest.raises(_Stop):
+        tasks._run_loop(app)
+    assert calls == ["expire", "waiting", "purge"]
+
+    # Une panne des pointeuses n'arrête pas la boucle.
+    def boom(now):
+        calls.append("boom")
+        raise RuntimeError("panne")
+
+    calls.clear()
+    monkeypatch.setattr(tasks, "expire_leases", boom)
+    with pytest.raises(_Stop):
+        tasks._run_loop(app)
+    assert calls == ["boom", "purge"]

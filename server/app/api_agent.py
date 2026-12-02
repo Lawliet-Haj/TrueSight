@@ -5,6 +5,7 @@ Tous les endpoints sont sous ``/api/v1``. Auth ``Bearer <agent_token>`` sauf
 """
 import ipaddress
 import time
+import uuid
 from collections import defaultdict
 from datetime import date, timedelta, timezone
 from threading import Lock
@@ -27,7 +28,7 @@ from .models import (
     User,
 )
 from .models import utcnow
-from .pointeuse_scheduler import jobs_for_agent
+from .pointeuse_scheduler import handle_report, jobs_for_agent
 from .security import (
     agent_required,
     agent_required_by_command,
@@ -746,6 +747,28 @@ def post_result(command_id):
 
     db.session.commit()
     return jsonify({"ok": True}), 200
+
+
+# --------------------------------------------------------------------------
+# POST /agents/{agent_id}/pointeuse-jobs/{job_id} : compte rendu d'une lecture
+# --------------------------------------------------------------------------
+@bp.post("/agents/<agent_id>/pointeuse-jobs/<job_id>")
+@agent_required
+def pointeuse_report(agent_id, job_id):
+    """Compte rendu d'une tâche de pointeuse (spec § 6.4).
+
+    400 : corps qui n'est pas un objet JSON ; 404 : tâche inconnue ; 409 : tâche
+    d'un autre PC ou déjà close. Dans ces trois cas, rien n'est modifié.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "corps JSON (objet) attendu"}), 400
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except ValueError:
+        return jsonify({"error": "tâche introuvable"}), 404
+    payload, code = handle_report(g.agent, job_uuid, data, utcnow())
+    return jsonify(payload), code
 
 
 def _truncate(text: str, max_bytes: int) -> str:

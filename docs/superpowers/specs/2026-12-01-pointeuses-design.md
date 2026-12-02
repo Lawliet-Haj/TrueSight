@@ -113,8 +113,9 @@ Pointeuse ──TCP 4370, réseau local──> PC choisi (agent TrueSight 1.6.0)
 **Données**
 - `pointeuses` : nom, emplacement (`site_id`, obligatoire), IP, port (4370), Comm Key (facultative,
   chiffrée), adresse Odoo (`https://…`, celle du staging d'abord), jeton Odoo (chiffré, saisi une fois,
-  jamais réaffiché), intervalle (5 min), remise à l'heure (non par défaut) et son seuil (60 s), seuil
-  d'alerte (1 h d'échecs de suite), active (oui/non), état courant (§ 6.3), titulaire (dernier PC
+  jamais réaffiché) ; **adresse et jeton sont facultatifs à la création** : sans l'un des deux, la
+  pointeuse ne synchronise jamais mais peut être testée (R8) ; intervalle (5 min), remise à l'heure (non par défaut) et son seuil (60 s), seuil
+  d'alerte (1 h d'échecs de suite), active (oui/non ; **décochée par défaut** à la création, R8), état courant (§ 6.3), titulaire (dernier PC
   ayant réussi), PC en charge + fin de la réservation (`lease_until`), prochaine synchro due,
   dernière synchro réussie, dernier écart d'horloge, dernier nombre de pointages gardés par la pointeuse,
   capacité de sa mémoire, empreinte des 10 premiers pointages (§ 6.2), n° de série, nom et firmware
@@ -211,8 +212,10 @@ fonctionne, ce qui rend les journaux lisibles.
 
 **Attribution, au battement** : quand un PC envoie son battement, le serveur regarde chaque pointeuse
 active de son emplacement qui est due et sans réservation en cours. Si ce PC est le **premier
-candidat** de l'ordre, il la réserve (verrou de ligne PostgreSQL, `SELECT … FOR UPDATE SKIP LOCKED`,
-pour que deux battements simultanés ne la confient pas deux fois) pour 4 minutes, et la tâche part dans
+candidat** de l'ordre, il la réserve pour 4 minutes par un `UPDATE … WHERE lease_until IS NULL`
+conditionnel, réussi seulement si une ligne a été modifiée (`rowcount == 1`) : deux battements
+simultanés ne la confient donc pas deux fois. Pour une synchro, l'UPDATE vérifie aussi que l'adresse
+Odoo et le jeton sont encore posés, et la tâche part dans
 la réponse du battement (champ `pointeuse_jobs`). Sinon, rien : le premier candidat la prendra à son
 propre battement, dans les 30 s.
 
@@ -227,6 +230,17 @@ propre battement, dans les 30 s.
 | Pas de compte rendu à la fin de la réservation (PC figé, éteint en cours) | pause 15 min | la boucle de fond libère la réservation ; due tout de suite |
 | `pointeuse_refuse` (Comm Key refusée) ou `odoo_refuse` (401, 404, `wrong_device`, `bad_request`, `too_many`) | aucun | **bloquée** : erreur de réglage, plus aucune tâche jusqu'à « Remettre en route », alerte immédiate |
 
+**Pauses (R10).** Changer l'IP, le port ou la Comm Key d'une pointeuse, ou cliquer sur « Synchroniser
+maintenant » ou « Remettre en route », lève les pauses de tous les PC pour cette pointeuse (la
+situation qui les justifiait a peut-être changé). Un **test de lecture raté** ne met jamais le PC en
+pause, ne compte pas dans les 24 h, ne bloque pas la pointeuse et n'alerte pas.
+
+**Annonce d'une mise à jour (R12).** Les tâches sont remises même quand le battement annonce aussi
+une mise à jour de l'agent : seul le premier candidat peut réserver, donc en retenir les tâches
+bloquerait la pointeuse pour tous si ce PC n'arrive pas à se mettre à jour. Coût accepté : une tâche
+parfois perdue pendant la bascule ; sa réservation expire (« sans compte rendu »), pause de 15 min,
+et le PC suivant prend la main.
+
 **Aucun candidat** (tous éteints, en pause ou hors réseau) : état « En attente d'un PC » ; la pointeuse
 reste due et part dès qu'un candidat revient. Si **tous** les candidats échouent par
 `pointeuse_injoignable`, c'est probablement la pointeuse elle-même (coupure) : état « En échec » (le
@@ -237,7 +251,9 @@ son historique ; tant qu'aucun PC n'est là, les pointages attendent dans la poi
 entier au retour du premier PC. Attendre n'est donc jamais une panne, et **on n'alerte jamais parce
 que personne n'a essayé**, seulement quand un PC a essayé et a échoué.
 
-**États** (page Pointeuses) : **À jour** · **En attente d'un PC** (depuis …, sans alerte ; la page
+**États** (page Pointeuses) : **À jour** (dernière réussite il y a moins de intervalle + 240 s + 60 s ;
+R9) · **En retard** (la dernière réussite est plus ancienne ; jamais d'alerte, c'est un simple
+constat, et « jamais synchronisée » quand aucune réussite n'existe) · **En attente d'un PC** (depuis …, sans alerte ; la page
 précise si des PC de l'emplacement sont en ligne sans être sur le réseau de la pointeuse) ·
 **En échec** · **Bloquée : réglage**.
 
@@ -267,8 +283,10 @@ par PC défaillant.
 ### 6.4 Échange serveur ↔ agent
 
 - **Réponse du battement** : `pointeuse_jobs: [{job_id, kind: "sync"|"test", pointeuse_id, name, ip,
-  port, comm_key, odoo_url, odoo_token, set_clock, clock_threshold_s, deadline, previous_fingerprint,
-  previous_record_count}]`. Absent quand il n'y a rien à faire. Un agent < 1.6.0 n'en reçoit jamais.
+  port, comm_key, odoo_url, odoo_token, set_clock, clock_threshold_s, expires_in_s, deadline, previous_fingerprint,
+  previous_record_count}]`. Absent quand il n'y a rien à faire. **`expires_in_s`** est la durée dont
+  dispose la tâche : l'agent mesure sa limite avec son horloge monotone à partir de la réception, jamais
+  avec l'heure du PC (R11) ; `deadline` n'est là qu'à titre d'information. Un agent < 1.6.0 n'en reçoit jamais.
 - **Compte rendu** : `POST /api/v1/agents/<agent_id>/pointeuse-jobs/<job_id>` (authentification de
   l'agent) ; refusé si la tâche n'a pas été confiée à cet agent ou si elle est déjà close. Corps :
   `{ok, error_kind, message, serial, device_name, firmware, record_count, user_count, fingerprint,
@@ -276,14 +294,16 @@ par PC défaillant.
   renvoie Odoo ne sont pas remontés : on les lit dans Odoo.
 - **Test de lecture** (`kind: "test"`) : lit la pointeuse sans appeler Odoo et rend n° de série, nom,
   firmware, heure, nombre de personnes et de pointages. Il sert à vérifier une pointeuse avant de lui
-  donner un jeton Odoo.
+  donner un jeton Odoo : il peut donc tourner avant la saisie du jeton et sur une pointeuse inactive
+  (R8), et ses résultats (série, nom, firmware, nombres) s'affichent sur la page.
 
 ### 6.5 Écran TrueSight
 
 Nouvelle page **Pointeuses** dans le rail :
-- liste par emplacement : nom, IP, état (À jour / En attente d'un PC / En échec / Bloquée : réglage),
+- liste par emplacement : nom, IP, état (À jour / En retard / En attente d'un PC / En échec / Bloquée : réglage),
   dernière synchro réussie, PC qui l'a faite, écart d'horloge, pointages gardés et remplissage de la
   mémoire ;
+- création : jeton et adresse Odoo facultatifs, « Active » décochée par défaut (R8) ;
 - fiche : réglages (le jeton s'affiche « défini », avec « Changer le jeton »), PC candidats avec leur
   état (titulaire, en pause jusqu'à…, hors réseau), 50 dernières tentatives, boutons « Synchroniser
   maintenant », « Tester la lecture » et « Remettre en route ».
@@ -380,6 +400,16 @@ Mise en place sur le **staging** (prod plus tard, sur GO) :
   Haja).
 - Réglages des pointeuses dans TrueSight, pas dans Odoo (Odoo ne peut pas redonner un jeton).
 - Jetons chiffrés en base avec une clé du `.env`.
+- R8 : on peut créer une pointeuse sans jeton ni adresse Odoo, inactive, et la tester avant de la
+  mettre en service ; une synchro ne part jamais sans les deux.
+- R9 : « À jour » seulement si la dernière réussite date de moins de intervalle + 240 s + 60 s ;
+  sinon « En retard », sans alerte.
+- R10 : changer IP, port ou Comm Key, « Synchroniser maintenant » et « Remettre en route » lèvent les
+  pauses ; un test raté ne pénalise jamais la pointeuse ni le PC.
+- R11 : la tâche porte `expires_in_s` et l'agent la borne avec son horloge monotone, pas avec l'heure
+  du PC (qui peut être fausse).
+- R12 : une mise à jour annoncée ne retient pas les tâches ; on accepte d'en perdre parfois une
+  pendant la bascule plutôt que de bloquer une pointeuse sur un PC qui ne se met pas à jour.
 
 ## 11. Laissé au constructeur
 

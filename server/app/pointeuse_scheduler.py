@@ -15,7 +15,7 @@ from sqlalchemy import update
 
 from .extensions import db
 from .models import Agent, Pointeuse, PointeusePc, PointeuseTentative
-from .pointeuse_crypto import decrypt_secret
+from .pointeuse_crypto import SecretKeyMissing, decrypt_secret
 from .releases import parse_version
 
 ONLINE_SECONDS = 90
@@ -117,6 +117,7 @@ def _iso_z(dt: datetime) -> str:
 
 
 def _comm_key(p: Pointeuse) -> int:
+    """Comm Key en clair (0 si absente ou non numérique). Peut lever SecretKeyMissing."""
     if not p.comm_key_enc:
         return 0
     try:
@@ -141,6 +142,17 @@ def jobs_for_agent(agent: Agent, now: datetime) -> list[dict]:
         if not cands or cands[0].id != agent.id:
             continue
         is_test = bool(p.test_requested)
+        # Secrets lus AVANT la réservation : illisibles = on passe, rien n'est pris.
+        try:
+            comm_key = _comm_key(p)
+            odoo_token = (
+                decrypt_secret(p.odoo_token_enc)
+                if (not is_test and p.odoo_token_enc) else None
+            )
+        except SecretKeyMissing:
+            current_app.logger.warning(
+                "pointeuse %s : secrets illisibles, tâche non remise", p.id)
+            continue
         job_id = uuid.uuid4()
         until = now + timedelta(seconds=LEASE_SECONDS)
         res = db.session.execute(
@@ -165,7 +177,7 @@ def jobs_for_agent(agent: Agent, now: datetime) -> list[dict]:
             "name": p.name,
             "ip": p.ip,
             "port": p.port,
-            "comm_key": _comm_key(p),
+            "comm_key": comm_key,
             "set_clock": bool(p.set_clock),
             "clock_threshold_s": p.clock_threshold_s,
             "deadline": _iso_z(until),
@@ -174,6 +186,6 @@ def jobs_for_agent(agent: Agent, now: datetime) -> list[dict]:
         }
         if not is_test:
             job["odoo_url"] = p.odoo_url
-            job["odoo_token"] = decrypt_secret(p.odoo_token_enc) if p.odoo_token_enc else None
+            job["odoo_token"] = odoo_token
         jobs.append(job)
     return jobs

@@ -243,8 +243,9 @@ def two_pcs(client, app):
 
 def test_job_given_to_first_candidate_only(client, app, two_pcs):
     _, pid, hb = two_pcs
-    assert [j["pointeuse_id"] for j in hb("A-PC")["pointeuse_jobs"]] == [str(pid)]
+    # B-PC d'abord : il n'est pas premier candidat, donc rien, bien que due.
     assert "pointeuse_jobs" not in hb("B-PC")
+    assert [j["pointeuse_id"] for j in hb("A-PC")["pointeuse_jobs"]] == [str(pid)]
 
 
 def test_job_payload_has_token_and_deadline(client, app, two_pcs):
@@ -334,3 +335,39 @@ def test_test_request_gives_test_job_without_token(client, app, two_pcs):
     assert job["comm_key"] == 123
     with app.app_context():
         assert db.session.get(Pointeuse, pid).test_requested is False
+
+
+def test_lease_claim_rowcount_guard(client, app, two_pcs, monkeypatch):
+    from app import pointeuse_scheduler as sch
+    from app.models import Agent, PointeuseTentative, utcnow
+
+    hb = two_pcs[2]
+    assert hb("A-PC")["pointeuse_jobs"]
+    monkeypatch.setattr(sch, "is_due", lambda p, now: True)
+    with app.app_context():
+        a = db.session.query(Agent).filter_by(hostname="A-PC").one()
+        assert sch.jobs_for_agent(a, utcnow()) == []
+        assert db.session.query(PointeuseTentative).count() == 1
+
+
+def test_unreadable_secret_gives_no_claim(client, app, two_pcs):
+    from app.models import Pointeuse, PointeuseTentative
+
+    _, pid, hb = two_pcs
+    with app.app_context():
+        db.session.get(Pointeuse, pid).odoo_token_enc = "illisible"
+        db.session.commit()
+    assert "pointeuse_jobs" not in hb("A-PC")
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).lease_until is None
+        assert db.session.query(PointeuseTentative).count() == 0
+
+
+def test_scheduler_failure_keeps_heartbeat_ok(client, app, two_pcs, monkeypatch):
+    from app import api_agent
+
+    def boom(agent, now):
+        raise RuntimeError("panne")
+
+    monkeypatch.setattr(api_agent, "jobs_for_agent", boom)
+    assert "pointeuse_jobs" not in two_pcs[2]("A-PC")

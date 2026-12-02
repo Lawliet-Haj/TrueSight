@@ -438,7 +438,13 @@ def heartbeat(agent_id):
         "agent_update": agent_update,
     }
     # Tâches de lecture de pointeuse : clé présente seulement si non vide.
-    pointeuse_jobs = jobs_for_agent(agent, utcnow())
+    # Isolé : une panne du planificateur ne doit jamais casser le battement.
+    try:
+        pointeuse_jobs = jobs_for_agent(agent, utcnow())
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        current_app.logger.exception("pointeuses : remise des tâches impossible")
+        pointeuse_jobs = []
     if pointeuse_jobs:
         body["pointeuse_jobs"] = pointeuse_jobs
     return jsonify(body), 200

@@ -227,6 +227,10 @@ if ($CertThumbprint -or $PfxPath) {
 #       l'agent : sous licence GPL (pyzk), il est livre dans pointeuse\ avec ses
 #       sources. Construit apres l'agent, signe de la meme facon, avant l'empaquetage.
 Write-Host "Compilation du programme de lecture des pointeuses..." -ForegroundColor Yellow
+# Jamais de reste d'un build precedent : un echec de PyInstaller ne doit pas
+# laisser passer un ancien programme.
+$pointeuseOld = Join-Path $scriptDir "dist\truesight-pointeuse"
+if (Test-Path $pointeuseOld) { Remove-Item -Recurse -Force $pointeuseOld -Confirm:$false }
 python -m PyInstaller `
     --onedir `
     --name "truesight-pointeuse" `
@@ -235,6 +239,10 @@ python -m PyInstaller `
     --paths "$scriptDir" `
     --collect-submodules "zk" `
     "$scriptDir\run_pointeuse.py"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "=== Build echoue : PyInstaller (truesight-pointeuse) a echoue ===" -ForegroundColor Red
+    exit 1
+}
 
 $pointeuseBuildDir = Join-Path $scriptDir "dist\truesight-pointeuse"
 $pointeuseExe = Join-Path $pointeuseBuildDir "truesight-pointeuse.exe"
@@ -257,12 +265,17 @@ if ($CertThumbprint -or $PfxPath) {
 
 # Copie dans le paquet de l'agent : dist\truesight-agent\pointeuse\
 $pointeuseDest = Join-Path $appDir "pointeuse"
+if (Test-Path $pointeuseDest) { Remove-Item -Recurse -Force $pointeuseDest -Confirm:$false }
 New-Item -ItemType Directory -Force -Path $pointeuseDest | Out-Null
 Copy-Item -Path (Join-Path $pointeuseBuildDir "*") -Destination $pointeuseDest -Recurse -Force
 
 # Sources (obligation GPL) : paquet du programme, run_pointeuse.py, pyzk tel
 # qu'installe, texte de la licence.
-$zkDir = (python -c "import zk, os; print(os.path.dirname(zk.__file__))").Trim()
+$zkDir = "$(python -c "import zk, os; print(os.path.dirname(zk.__file__))")".Trim()
+if ($LASTEXITCODE -ne 0 -or -not $zkDir -or -not (Test-Path (Join-Path $zkDir "__init__.py"))) {
+    Write-Host "=== Build interrompu : package pyzk (zk) introuvable ===" -ForegroundColor Red
+    exit 1
+}
 $srcStage = Join-Path $scriptDir "build\pointeuse-source"
 if (Test-Path $srcStage) { Remove-Item -Recurse -Force $srcStage -Confirm:$false }
 New-Item -ItemType Directory -Force -Path $srcStage | Out-Null
@@ -274,6 +287,10 @@ Get-ChildItem -Path $srcStage -Recurse -Directory -Filter "__pycache__" | Remove
 $srcZip = Join-Path $pointeuseDest "truesight-pointeuse-source.zip"
 if (Test-Path $srcZip) { Remove-Item -Force $srcZip }
 Compress-Archive -Path (Join-Path $srcStage "*") -DestinationPath $srcZip -CompressionLevel Optimal
+if (-not (Test-Path $srcZip) -or (Get-Item $srcZip).Length -eq 0) {
+    Write-Host "=== Build interrompu : zip des sources de la pointeuse non cree ===" -ForegroundColor Red
+    exit 1
+}
 Write-Host "Programme pointeuse : $pointeuseDest" -ForegroundColor Green
 
 # 6. Empaquetage : version.txt + zip versionné + empreinte SHA-256.

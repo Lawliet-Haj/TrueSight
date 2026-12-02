@@ -48,6 +48,15 @@ def test_hello_and_sync_send_bearer_and_parse():
     assert k1.get("verify", True) is True
 
 
+def test_per_call_timeout_overrides_default():
+    s = Session(Rep(200, {"ok": True}))
+    c = OdooPointeuse("https://odoo.exemple.fr", TOKEN, timeout=60, session=s)
+    c.hello()
+    c.hello(timeout=12.5)
+    c.sync({"a": 1}, timeout=7)
+    assert [kw["timeout"] for _, _, kw in s.appels] == [60, 12.5, 7]
+
+
 @pytest.mark.parametrize("status", [401, 404, 409])
 def test_refusals(status):
     s = Session(Rep(status, {"ok": False, "error": "wrong_device", "message": "Autre pointeuse"}))

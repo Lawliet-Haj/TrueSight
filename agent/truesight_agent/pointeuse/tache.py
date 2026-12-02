@@ -16,6 +16,7 @@ from truesight_agent.pointeuse.odoo import OdooErreur, OdooPointeuse
 
 MARGE_S = 30          # tâche abandonnée 30 s avant la fin de la réservation
 CONNEXION_S = 10      # connexion à la pointeuse
+APPEL_ODOO_S = 60     # délai d'un appel à Odoo, borné par le temps restant
 SEUIL_HORLOGE_S = 60  # seuil de remise à l'heure par défaut
 MESSAGE_DELAI = "Délai de la tâche dépassé (fin de la réservation proche)"
 _ERREURS_LECTURE = {"pointeuse_injoignable", "pointeuse_refuse", "pointeuse_erreur"}
@@ -124,9 +125,16 @@ def _tester(job: dict, rapport: dict, limite: datetime, now, lire) -> None:
     _verifier(sortie)
 
 
-def _bonjour(odoo) -> tuple:
+def _delai_odoo(limite: datetime, now) -> float:
+    """Délai d'un appel à Odoo : il ne doit pas déborder la limite. La réservation n'a
+    pas de grâce côté serveur : un appel qui dure la ferait passer à un autre PC et ce
+    compte rendu recevrait 409. Plus de temps → échec « délai »."""
+    return min(APPEL_ODOO_S, _reste(limite, now))
+
+
+def _bonjour(odoo, limite: datetime, now) -> tuple:
     try:
-        bonjour = odoo.hello()
+        bonjour = odoo.hello(timeout=_delai_odoo(limite, now))
     except OdooErreur as exc:
         raise _Echec(exc.kind, str(exc)) from None
     try:
@@ -145,7 +153,7 @@ def _synchroniser(job: dict, rapport: dict, limite: datetime, now, lire, odoo_fa
     odoo = odoo_factory(job.get("odoo_url"), job.get("odoo_token"))
 
     # 1. Ce qu'Odoo attend : heure juste, dernier pointage reçu, date de reprise.
-    reprise, maintenant, last_seq, cible = _bonjour(odoo)
+    reprise, maintenant, last_seq, cible = _bonjour(odoo, limite, now)
 
     # 2. Lecture de la pointeuse (l'heure en dernier ; remise à l'heure si demandée).
     sortie = _lire(job, "lecture", cible, bool(job.get("set_clock")), limite, now, lire)
@@ -174,11 +182,13 @@ def _synchroniser(job: dict, rapport: dict, limite: datetime, now, lire, odoo_fa
     for cle in ("sent", "created", "already", "anomalies", "bad_clock"):
         rapport[cle] = 0
     for un in corps:
-        if (limite - now()).total_seconds() <= 0:
-            raise _Echec("pointeuse_erreur", "%s : envoi interrompu après %d pointage(s)"
-                         % (MESSAGE_DELAI, rapport["sent"]))
         try:
-            reponse = odoo.sync(un)
+            delai = _delai_odoo(limite, now)
+        except _Echec:
+            raise _Echec("pointeuse_erreur", "%s : envoi interrompu après %d pointage(s)"
+                         % (MESSAGE_DELAI, rapport["sent"])) from None
+        try:
+            reponse = odoo.sync(un, timeout=delai)
         except OdooErreur as exc:
             raise _Echec(exc.kind, str(exc)) from None
         if not reponse.get("ok"):

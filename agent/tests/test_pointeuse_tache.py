@@ -80,27 +80,39 @@ class FauxLire:
         return self.reponse
 
 
+LIMITE = datetime(2026, 12, 2, 9, 3, 30, tzinfo=timezone.utc)   # deadline - 30 s
+
+
 class FauxOdoo:
-    def __init__(self, last_seq=0, erreur_hello=None, erreur_sync=None, apres_sync=None, **hello):
+    def __init__(self, last_seq=0, erreur_hello=None, erreur_sync=None, apres_sync=None,
+                 erreur_au_lot=1, horloge=None, **hello):
         self.bonjour = {"ok": True, "import_from": "2026-11-01",
                         "target_device_time": "2026-12-02 12:00:00", "last_seq": last_seq,
                         "serial": "CKXX123"}
         self.bonjour.update(hello)
         self.erreur_hello, self.erreur_sync, self.apres_sync = erreur_hello, erreur_sync, apres_sync
+        self.erreur_au_lot, self.horloge = erreur_au_lot, horloge
         self.envois, self.fabrique_avec = [], []
+        self.delais = []    # (appel, délai reçu, temps restant avant la limite à l'appel)
 
     def usine(self, url, token, **kw):
         self.fabrique_avec.append((url, token))
         return self
 
-    def hello(self):
+    def _noter(self, appel, timeout):
+        reste = (LIMITE - self.horloge()).total_seconds() if self.horloge else None
+        self.delais.append((appel, timeout, reste))
+
+    def hello(self, timeout=None):
+        self._noter("hello", timeout)
         if self.erreur_hello:
             raise self.erreur_hello
         return dict(self.bonjour)
 
-    def sync(self, body):
+    def sync(self, body, timeout=None):
+        self._noter("sync", timeout)
         self.envois.append(body)
-        if self.erreur_sync:
+        if self.erreur_sync and len(self.envois) >= self.erreur_au_lot:
             raise self.erreur_sync
         if self.apres_sync:
             self.apres_sync()
@@ -144,6 +156,19 @@ def test_sync_job_happy_path():
         10, 2, 100000)
     assert rapport["clock_offset_s"] == 5 and rapport["clock_set"] is False
     assert rapport["duration_s"] == pytest.approx(2.5)
+    assert [(appel, delai) for appel, delai, _ in odoo.delais] == [("hello", 60), ("sync", 60)]
+
+
+def test_odoo_calls_bounded_by_time_left():
+    horloge = Horloge(datetime(2026, 12, 2, 9, 2, 50, tzinfo=timezone.utc))   # 40 s avant la limite
+    odoo = FauxOdoo(horloge=horloge, apres_sync=lambda: horloge.avancer(15))
+    lire = FauxLire(lecture(pointages(1200)))
+    rapport = lancer(tache_sync(), lire, odoo, horloge=horloge)
+    assert rapport["ok"] is True and rapport["sent"] == 1200
+    assert [(appel, round(delai)) for appel, delai, _ in odoo.delais] == [
+        ("hello", 40), ("sync", 40), ("sync", 25), ("sync", 10)]
+    assert all(0 < delai <= reste for _, delai, reste in odoo.delais)
+    assert lire.demandes[0][1] == pytest.approx(40)
 
 
 def test_sync_job_asks_clock_reset_only_when_job_says_so():
@@ -306,6 +331,21 @@ def test_deadline_reached_between_lots():
     assert rapport["ok"] is False and rapport["error_kind"] == "pointeuse_erreur"
     assert "délai" in rapport["message"].lower()
     assert rapport["sent"] == 500 and rapport["created"] == 499
+    # Le serveur garde la progression d'un échec (R6) : empreinte et nombre sont rendus.
+    assert rapport["fingerprint"] == envoi.empreinte(records)
+    assert rapport["record_count"] == 1200
+
+
+def test_odoo_error_after_some_lots_keeps_progress():
+    records = pointages(1200)
+    odoo = FauxOdoo(erreur_sync=OdooErreur("odoo_injoignable", "Odoo ne répond pas (délai dépassé)"),
+                    erreur_au_lot=2)
+    rapport = lancer(tache_sync(previous_fingerprint="ancienne"), FauxLire(lecture(records)), odoo)
+    assert len(odoo.envois) == 2
+    assert rapport["ok"] is False and rapport["error_kind"] == "odoo_injoignable"
+    assert rapport["sent"] == 500 and rapport["created"] == 499
+    assert rapport["fingerprint"] == envoi.empreinte(records)
+    assert rapport["record_count"] == 1200 and rapport["full_resend"] is True
 
 
 def test_no_time_left_nothing_is_started():

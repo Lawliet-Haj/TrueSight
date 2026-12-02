@@ -27,20 +27,21 @@ class OdooPointeuse:
     def __repr__(self):
         return "OdooPointeuse(url=%r)" % self._url
 
-    def hello(self) -> dict:
-        return self._appeler("GET", "/hello")
+    def hello(self, timeout: float | None = None) -> dict:
+        return self._appeler("GET", "/hello", timeout=timeout)
 
-    def sync(self, body: dict) -> dict:
-        return self._appeler("POST", "/sync", body)
+    def sync(self, body: dict, timeout: float | None = None) -> dict:
+        return self._appeler("POST", "/sync", body, timeout=timeout)
 
-    def _appeler(self, methode: str, chemin: str, body=None) -> dict:
+    def _appeler(self, methode: str, chemin: str, body=None, timeout=None) -> dict:
+        """`timeout` (secondes) : délai de CET appel ; sinon celui du client."""
         if not self._url.startswith("https://"):
             raise OdooErreur("odoo_refuse", "L'adresse d'Odoo doit commencer par https://")
         session = self._session or requests.Session()
         kw = {
             "headers": {"Authorization": "Bearer " + self._token,
                         "User-Agent": "TrueSight-Pointeuse/" + __version__},
-            "timeout": self._timeout,
+            "timeout": self._timeout if timeout is None else timeout,
             "verify": True,
         }
         if body is not None:

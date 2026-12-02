@@ -27,6 +27,7 @@ from .models import (
     User,
 )
 from .models import utcnow
+from .pointeuse_scheduler import jobs_for_agent
 from .security import (
     agent_required,
     agent_required_by_command,
@@ -429,18 +430,18 @@ def heartbeat(agent_id):
     remote_session = _remote_session_for_agent(agent, "/ws/remote/agent")
     # Signalisation auto-update : présent si une release plus récente est publiée.
     agent_update = _agent_update_for(agent)
-    return (
-        jsonify(
-            {
-                "ok": True,
-                "pending_commands": pending_count,
-                "config": config,
-                "remote_session": remote_session,
-                "agent_update": agent_update,
-            }
-        ),
-        200,
-    )
+    body = {
+        "ok": True,
+        "pending_commands": pending_count,
+        "config": config,
+        "remote_session": remote_session,
+        "agent_update": agent_update,
+    }
+    # Tâches de lecture de pointeuse : clé présente seulement si non vide.
+    pointeuse_jobs = jobs_for_agent(agent, utcnow())
+    if pointeuse_jobs:
+        body["pointeuse_jobs"] = pointeuse_jobs
+    return jsonify(body), 200
 
 
 def _agent_has_live_session(agent: Agent) -> bool:

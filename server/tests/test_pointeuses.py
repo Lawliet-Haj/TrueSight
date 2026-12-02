@@ -175,3 +175,162 @@ def test_agent_detail_exposes_local_ipv4(admin_session, client):
     resp = admin_session.get(f"/api/v1/agents/{aid}")
     assert resp.status_code == 200
     assert resp.get_json()["local_ipv4"] == ["192.168.1.20/24"]
+
+
+# --- Tâche 3 : choix du PC et remise des tâches --------------------------
+def _site(name="Tana"):
+    from app.models import Site
+
+    s = Site(name=name)
+    db.session.add(s)
+    db.session.commit()
+    return s.id
+
+
+def _pointeuse(app, site, ip="10.216.1.21", **kw):
+    from app.models import Pointeuse
+    from app.pointeuse_crypto import encrypt_secret
+
+    with app.app_context():
+        p = Pointeuse(name="Entrée", site_id=site, ip=ip,
+                      odoo_url="https://odoo.example.com",
+                      odoo_token_enc=encrypt_secret("jeton-odoo-123"), **kw)
+        db.session.add(p)
+        db.session.commit()
+        return p.id
+
+
+def _agent_online(client, app, site, ipv4, version="1.6.0", hostname="PC"):
+    resp = client.post("/api/v1/enroll", json={
+        "enrollment_token": TestConfig.ENROLLMENT_TOKEN,
+        "machine_id": "M-" + hostname, "hostname": hostname,
+        "os_version": "Windows 11", "agent_version": version})
+    data = resp.get_json()
+    from app.models import Agent
+    import uuid as _u
+
+    with app.app_context():
+        a = db.session.get(Agent, _u.UUID(data["agent_id"]))
+        a.site_id = site
+        db.session.commit()
+    _hb(client, data["agent_id"], data["agent_token"], ipv4, version, hostname)
+    return data["agent_id"], data["agent_token"]
+
+
+def _hb(client, aid, token, ipv4, version="1.6.0", hostname="PC"):
+    r = client.post(f"/api/v1/agents/{aid}/heartbeat", headers=_auth(token),
+                    json={"local_ipv4": ipv4, "agent_version": version,
+                          "hostname": hostname, "metrics": {}})
+    assert r.status_code == 200
+    return r.get_json()
+
+
+@pytest.fixture()
+def two_pcs(client, app):
+    with app.app_context():
+        site = _site()
+    pcs = {}
+    for n in ("A-PC", "B-PC"):
+        pcs[n] = _agent_online(client, app, site, ["10.216.1.30/24"], hostname=n)
+    pid = _pointeuse(app, site)  # après les agents : aucun battement ne l'a prise
+
+    def hb(name):
+        aid, tok = pcs[name]
+        return _hb(client, aid, tok, ["10.216.1.30/24"], hostname=name)
+
+    return site, pid, hb
+
+
+def test_job_given_to_first_candidate_only(client, app, two_pcs):
+    _, pid, hb = two_pcs
+    assert [j["pointeuse_id"] for j in hb("A-PC")["pointeuse_jobs"]] == [str(pid)]
+    assert "pointeuse_jobs" not in hb("B-PC")
+
+
+def test_job_payload_has_token_and_deadline(client, app, two_pcs):
+    job = two_pcs[2]("A-PC")["pointeuse_jobs"][0]
+    assert job["odoo_token"] == "jeton-odoo-123" and job["kind"] == "sync"
+    assert job["deadline"].endswith("Z") and job["comm_key"] == 0
+
+
+def test_candidates_filters(client, app):
+    from datetime import timedelta
+    from app.models import Agent, Pointeuse, PointeusePc, utcnow
+    from app.pointeuse_scheduler import candidates
+    import uuid as _u
+
+    with app.app_context():
+        site, other = _site(), _site("Autre")
+    ok = _agent_online(client, app, site, ["10.216.1.5/24"], hostname="OK-PC")
+    _agent_online(client, app, other, ["10.216.1.6/24"], hostname="AUTRE")
+    _agent_online(client, app, site, ["10.216.1.7/24"], version="1.5.14", hostname="OLD")
+    stale = _agent_online(client, app, site, ["10.216.1.8/24"], hostname="STALE")
+    _agent_online(client, app, site, ["192.168.1.10/24"], hostname="OFFNET")
+    paused = _agent_online(client, app, site, ["10.216.1.9/24"], hostname="PAUSED")
+    pid = _pointeuse(app, site)
+    with app.app_context():
+        now = utcnow()
+        db.session.get(Agent, _u.UUID(stale[0])).last_seen_at = now - timedelta(seconds=120)
+        db.session.add(PointeusePc(pointeuse_id=pid, agent_id=_u.UUID(paused[0]),
+                                   pause_until=now + timedelta(minutes=5)))
+        db.session.commit()
+        p = db.session.get(Pointeuse, pid)
+        assert [a.hostname for a in candidates(p, now)] == ["OK-PC"]
+
+
+def test_holder_first_then_previous_successes(client, app):
+    from datetime import timedelta
+    from app.models import Pointeuse, PointeusePc, utcnow
+    from app.pointeuse_scheduler import candidates
+    import uuid as _u
+
+    with app.app_context():
+        site = _site()
+    ids = {n: _agent_online(client, app, site, ["10.216.1.5/24"], hostname=n)[0]
+           for n in ("A", "B", "C", "D")}
+    pid = _pointeuse(app, site)
+    with app.app_context():
+        now = utcnow()
+        p = db.session.get(Pointeuse, pid)
+        p.holder_agent_id = _u.UUID(ids["D"])
+        db.session.add(PointeusePc(pointeuse_id=pid, agent_id=_u.UUID(ids["C"]),
+                                   last_ok_at=now - timedelta(hours=1)))
+        db.session.add(PointeusePc(pointeuse_id=pid, agent_id=_u.UUID(ids["B"]),
+                                   last_ok_at=now - timedelta(hours=2)))
+        db.session.commit()
+        assert [a.hostname for a in candidates(p, now)] == ["D", "C", "B", "A"]
+
+
+def test_lease_taken_once(client, app, two_pcs):
+    from app.models import Agent, utcnow
+    from app.pointeuse_scheduler import jobs_for_agent
+    import uuid as _u
+
+    _, pid, hb = two_pcs
+    assert hb("A-PC")["pointeuse_jobs"]
+    with app.app_context():
+        a = db.session.query(Agent).filter_by(hostname="A-PC").one()
+        assert jobs_for_agent(a, utcnow()) == []
+
+
+def test_switch_off_gives_no_job(client, app, two_pcs):
+    app.config["POINTEUSES_ENABLED"] = False
+    assert "pointeuse_jobs" not in two_pcs[2]("A-PC")
+
+
+def test_test_request_gives_test_job_without_token(client, app, two_pcs):
+    from app.models import Pointeuse
+    from app.pointeuse_crypto import encrypt_secret
+
+    _, pid, hb = two_pcs
+    with app.app_context():
+        p = db.session.get(Pointeuse, pid)
+        p.test_requested = True
+        p.next_due_at = None
+        p.comm_key_enc = encrypt_secret("123")
+        db.session.commit()
+    job = hb("A-PC")["pointeuse_jobs"][0]
+    assert job["kind"] == "test" and "odoo_token" not in job and "odoo_url" not in job
+    assert job["comm_key"] == 123
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).test_requested is False

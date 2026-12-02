@@ -1,0 +1,95 @@
+import pytest
+import requests
+
+from truesight_agent import __version__
+from truesight_agent.pointeuse.odoo import OdooErreur, OdooPointeuse
+
+TOKEN = "jeton-secret-123"
+
+
+class Rep:
+    def __init__(self, status=200, data=None, bad_json=False):
+        self.status_code = status
+        self._data = data
+        self._bad = bad_json
+
+    def json(self):
+        if self._bad:
+            raise ValueError("pas du json")
+        return self._data
+
+
+class Session:
+    def __init__(self, reponse=None, erreur=None):
+        self.reponse, self.erreur, self.appels = reponse, erreur, []
+
+    def request(self, method, url, **kw):
+        self.appels.append((method, url, kw))
+        if self.erreur:
+            raise self.erreur
+        return self.reponse
+
+
+def client(session):
+    return OdooPointeuse("https://odoo.exemple.fr", TOKEN, session=session)
+
+
+def test_hello_and_sync_send_bearer_and_parse():
+    s = Session(Rep(200, {"ok": True}))
+    c = client(s)
+    assert c.hello() == {"ok": True}
+    assert c.sync({"a": 1}) == {"ok": True}
+    (m1, u1, k1), (m2, u2, k2) = s.appels
+    assert (m1, u1) == ("GET", "https://odoo.exemple.fr/pointage/pointeuse/api/v1/hello")
+    assert (m2, u2) == ("POST", "https://odoo.exemple.fr/pointage/pointeuse/api/v1/sync")
+    assert k2["json"] == {"a": 1}
+    assert k1["headers"]["Authorization"] == "Bearer " + TOKEN
+    assert k1["headers"]["User-Agent"] == "TrueSight-Pointeuse/" + __version__
+    assert k1.get("verify", True) is True
+
+
+@pytest.mark.parametrize("status", [401, 404, 409])
+def test_refusals(status):
+    s = Session(Rep(status, {"ok": False, "error": "wrong_device", "message": "Autre pointeuse"}))
+    with pytest.raises(OdooErreur) as e:
+        client(s).sync({})
+    assert e.value.kind == "odoo_refuse"
+    if status == 409:
+        assert "Autre pointeuse" in str(e.value)
+
+
+def test_refusal_without_json_body():
+    with pytest.raises(OdooErreur) as e:
+        client(Session(Rep(404, bad_json=True))).hello()
+    assert e.value.kind == "odoo_refuse"
+
+
+@pytest.mark.parametrize("session", [
+    Session(Rep(502, {})),
+    Session(erreur=requests.Timeout("x")),
+    Session(erreur=requests.ConnectionError("x")),
+    Session(Rep(200, bad_json=True)),
+])
+def test_unreachable(session):
+    with pytest.raises(OdooErreur) as e:
+        client(session).sync({})
+    assert e.value.kind == "odoo_injoignable"
+
+
+def test_http_url_refused_without_call():
+    s = Session(Rep(200, {}))
+    with pytest.raises(OdooErreur) as e:
+        OdooPointeuse("http://odoo.exemple.fr", TOKEN, session=s).hello()
+    assert e.value.kind == "odoo_refuse"
+    assert s.appels == []
+
+
+def test_token_absent_from_exception_text():
+    cas = [Session(Rep(401, {"message": "non"})), Session(Rep(500, {})),
+           Session(erreur=requests.ConnectionError("Bearer " + TOKEN)),
+           Session(Rep(200, bad_json=True))]
+    for s in cas:
+        with pytest.raises(OdooErreur) as e:
+            client(s).hello()
+        assert TOKEN not in str(e.value) and TOKEN not in repr(e.value)
+    assert TOKEN not in repr(client(Session()))

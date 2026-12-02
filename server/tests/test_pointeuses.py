@@ -2000,8 +2000,8 @@ def test_one_failing_pointeuse_keeps_earlier_jobs(client, app, monkeypatch):
         assert [t.pointeuse_id for t in db.session.query(PointeuseTentative)] == [pa]
 
 
-# --- m4 : pas de tâche quand l'agent va se mettre à jour ---------------------
-def test_no_pointeuse_job_when_agent_update_announced(app, two_pcs, monkeypatch):
+# --- N1 (R12) : une mise à jour annoncée ne retient pas les tâches -----------
+def test_pointeuse_job_still_given_when_agent_update_announced(app, two_pcs, monkeypatch):
     from app import api_agent
     from app.models import Pointeuse, PointeuseTentative
 
@@ -2009,7 +2009,30 @@ def test_no_pointeuse_job_when_agent_update_announced(app, two_pcs, monkeypatch)
     monkeypatch.setattr(api_agent, "_agent_update_for",
                         lambda agent: {"version": "9.9.9", "url": "x", "sha256": "y", "size": 1})
     body = hb("A-PC")
-    assert body["agent_update"]["version"] == "9.9.9" and "pointeuse_jobs" not in body
+    assert body["agent_update"]["version"] == "9.9.9"
+    assert [j["pointeuse_id"] for j in body["pointeuse_jobs"]] == [str(pid)]
+    with app.app_context():
+        assert db.session.get(Pointeuse, pid).lease_until is not None
+        assert db.session.query(PointeuseTentative).count() == 1
+
+
+# --- Course entre le contrôle du jeton/adresse et la réservation -------------
+def test_claim_refused_when_url_removed_between_check_and_update(app, two_pcs, monkeypatch):
+    from sqlalchemy import update
+    from app import pointeuse_scheduler as sch
+    from app.models import Pointeuse, PointeuseTentative
+
+    _, pid, hb = two_pcs
+    vraie = sch._comm_key
+
+    def efface_puis_lit(p):  # appelée après _can_sync, avant l'UPDATE conditionnel
+        db.session.execute(
+            update(Pointeuse).where(Pointeuse.id == p.id).values(odoo_url=None),
+            execution_options={"synchronize_session": False})
+        return vraie(p)
+
+    monkeypatch.setattr(sch, "_comm_key", efface_puis_lit)
+    assert "pointeuse_jobs" not in hb("A-PC")
     with app.app_context():
         assert db.session.get(Pointeuse, pid).lease_until is None
         assert db.session.query(PointeuseTentative).count() == 0

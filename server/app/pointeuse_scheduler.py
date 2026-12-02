@@ -511,19 +511,29 @@ def _claim(agent: Agent, p: Pointeuse | None, now: datetime) -> dict | None:
     cands = candidates(p, now)
     if not cands or cands[0].id != agent.id:
         return None
+    # Adresse et jeton lus UNE fois, avant la réservation : la tâche porte ces valeurs
+    # et l'UPDATE ci-dessous vérifie qu'elles sont toujours posées.
+    odoo_url = p.odoo_url
+    token_enc = p.odoo_token_enc
     # Secrets lus AVANT la réservation : illisibles = on passe, rien n'est pris.
     try:
         comm_key = _comm_key(p)
-        odoo_token = None if is_test else decrypt_secret(p.odoo_token_enc)
+        odoo_token = None if is_test else decrypt_secret(token_enc)
     except SecretKeyMissing:
         current_app.logger.warning(
             "pointeuse %s : secrets illisibles, tâche non remise", p.id)
         return None
     job_id = uuid.uuid4()
     until = now + timedelta(seconds=LEASE_SECONDS)
+    conditions = [Pointeuse.id == p.id, Pointeuse.lease_until.is_(None)]
+    if not is_test:
+        # Une synchro ne se réserve que si l'adresse et le jeton sont encore posés
+        # (un réglage retiré entre le contrôle et la réservation ne laisse rien).
+        conditions += [Pointeuse.odoo_url.is_not(None),
+                       Pointeuse.odoo_token_enc.is_not(None)]
     res = db.session.execute(
         update(Pointeuse)
-        .where(Pointeuse.id == p.id, Pointeuse.lease_until.is_(None))
+        .where(*conditions)
         .values(lease_agent_id=agent.id, lease_until=until, lease_job_id=job_id,
                 waiting_since=None, test_requested=False)
     )
@@ -554,6 +564,6 @@ def _claim(agent: Agent, p: Pointeuse | None, now: datetime) -> dict | None:
         "previous_record_count": p.record_count,
     }
     if not is_test:
-        job["odoo_url"] = p.odoo_url
+        job["odoo_url"] = odoo_url
         job["odoo_token"] = odoo_token
     return job

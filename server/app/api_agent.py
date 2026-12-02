@@ -440,16 +440,17 @@ def heartbeat(agent_id):
     }
     # Tâches de lecture de pointeuse : clé présente seulement si non vide.
     # Isolé : une panne du planificateur ne doit jamais casser le battement.
-    # Aucune tâche quand l'agent va se mettre à jour : la bascule l'arrêterait en
-    # pleine lecture ; le candidat suivant (ou lui, à jour) la prendra.
+    # Les tâches sont remises même si une mise à jour est annoncée (décision R12) :
+    # seul le premier candidat peut réserver, donc retenir les tâches d'un PC qui ne
+    # parvient pas à se mettre à jour bloquerait la pointeuse pour tous. Une tâche
+    # perdue pendant la bascule expire (« sans compte rendu ») et le suivant la prend.
     pointeuse_jobs = []
-    if agent_update is None:
-        try:
-            pointeuse_jobs = jobs_for_agent(agent, utcnow())
-        except Exception:  # noqa: BLE001
-            db.session.rollback()
-            current_app.logger.exception("pointeuses : remise des tâches impossible")
-            pointeuse_jobs = []
+    try:
+        pointeuse_jobs = jobs_for_agent(agent, utcnow())
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        current_app.logger.exception("pointeuses : remise des tâches impossible")
+        pointeuse_jobs = []
     if pointeuse_jobs:
         body["pointeuse_jobs"] = pointeuse_jobs
     return jsonify(body), 200

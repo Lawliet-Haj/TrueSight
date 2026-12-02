@@ -1208,3 +1208,271 @@ def test_background_loop_runs_pointeuse_jobs(app, monkeypatch):
     with pytest.raises(_Stop):
         tasks._run_loop(app)
     assert calls == ["boom", "purge"]
+
+
+# --------------------------------------------------------------------------
+# Tâche 5 : API du tableau de bord
+# --------------------------------------------------------------------------
+def _mk_site(app, name="Tana"):
+    from app.models import Site
+
+    with app.app_context():
+        s = Site(name=name)
+        db.session.add(s)
+        db.session.commit()
+        return str(s.id)
+
+
+def _role_session(app, admin_session, email, role):
+    r = admin_session.post("/api/v1/users", json={"email": email, "name": "U", "role": role})
+    assert r.status_code == 201, r.get_data(as_text=True)
+    jeton = r.get_json()["invitation"]["lien"].rsplit("/", 1)[-1]
+    app.test_client().post(f"/invitation/{jeton}",
+                           data={"password": "motdepasse123", "confirm": "motdepasse123"})
+    c = app.test_client()
+    assert c.post("/login", data={"email": email, "password": "motdepasse123"}
+                  ).status_code in (302, 303)
+    return c
+
+
+def _payload(site, **kw):
+    d = {"name": "Entrée", "site_id": site, "ip": "10.216.1.21",
+         "odoo_url": "https://x.odoo.com", "odoo_token": "SECRET-TOKEN-xyz"}
+    d.update(kw)
+    return d
+
+
+def _audit_dump(app):
+    import json
+
+    from app.models import AuditLog
+
+    with app.app_context():
+        return json.dumps([(a.action, a.details) for a in db.session.query(AuditLog)],
+                          default=str)
+
+
+def test_viewer_cannot_list_admin_can(app, admin_session):
+    site = _mk_site(app)
+    admin_session.post("/api/v1/pointeuses", json=_payload(site))
+    viewer = _role_session(app, admin_session, "v@medicofi.fr", "viewer")
+    assert viewer.get("/api/v1/pointeuses").status_code == 403
+    admin = _role_session(app, admin_session, "a@medicofi.fr", "admin")
+    r = admin.get("/api/v1/pointeuses")
+    assert r.status_code == 200
+    rows = r.get_json()["pointeuses"]
+    assert len(rows) == 1 and rows[0]["site"]["name"] == "Tana"
+    assert rows[0]["state"] == "a_jour" and rows[0]["has_comm_key"] is False
+
+
+def test_admin_cannot_create_superadmin_can(app, admin_session):
+    site = _mk_site(app)
+    admin = _role_session(app, admin_session, "a@medicofi.fr", "admin")
+    assert admin.post("/api/v1/pointeuses", json=_payload(site)).status_code == 403
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(site, comm_key="123"))
+    assert r.status_code == 201
+    pid = r.get_json()["id"]
+    assert admin.patch(f"/api/v1/pointeuses/{pid}", json={"name": "X"}).status_code == 403
+    assert admin.post(f"/api/v1/pointeuses/{pid}/token",
+                      json={"odoo_token": "t"}).status_code == 403
+    assert admin.delete(f"/api/v1/pointeuses/{pid}").status_code == 403
+    d = admin.get(f"/api/v1/pointeuses/{pid}").get_json()
+    assert d["has_comm_key"] is True and d["has_token"] is True and d["tentatives"] == []
+
+
+def test_create_cleans_pasted_values(app, admin_session):
+    from app.models import Pointeuse
+    from app.pointeuse_crypto import decrypt_secret
+    import uuid as _u
+
+    site = _mk_site(app)
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(
+        site, name="  Entrée  ", ip=" 10.216.1.21 ", odoo_url=" https://x.odoo.com/ ",
+        odoo_token=" abc\n def\r\n", comm_key=" 42 "))
+    assert r.status_code == 201, r.get_data(as_text=True)
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(r.get_json()["id"]))
+        assert (p.name, p.ip, p.odoo_url) == ("Entrée", "10.216.1.21", "https://x.odoo.com")
+        assert decrypt_secret(p.odoo_token_enc) == "abcdef"
+        assert decrypt_secret(p.comm_key_enc) == "42"
+
+
+def test_create_refuses_http_url_and_bad_ip(app, admin_session):
+    site = _mk_site(app)
+    r = admin_session.post("/api/v1/pointeuses",
+                           json=_payload(site, odoo_url="http://x.odoo.com"))
+    assert r.status_code == 400 and "https://" in r.get_json()["error"]
+    for bad in ("999.1.1.1", "10.0.0", "pointeuse.local", "", "::1"):
+        assert admin_session.post("/api/v1/pointeuses",
+                                  json=_payload(site, ip=bad)).status_code == 400, bad
+    for k, v in (("port", 0), ("port", 70000), ("interval_min", 61), ("clock_threshold_s", 9),
+                 ("alert_after_min", 14), ("comm_key", "abc"), ("comm_key", 1000000),
+                 ("name", "  "), ("site_id", "nope"), ("set_clock", "oui")):
+        assert admin_session.post("/api/v1/pointeuses",
+                                  json=_payload(site, **{k: v})).status_code == 400, (k, v)
+    from app.models import Pointeuse
+
+    with app.app_context():
+        assert db.session.query(Pointeuse).count() == 0
+
+
+def test_token_never_in_responses_nor_audit(app, admin_session):
+    site = _mk_site(app)
+    secret, ck = "SECRET-TOKEN-xyz", "987654"
+    seen = []
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(site, comm_key=ck))
+    seen.append(r.get_data(as_text=True))
+    pid = r.get_json()["id"]
+    seen.append(admin_session.get("/api/v1/pointeuses").get_data(as_text=True))
+    seen.append(admin_session.get(f"/api/v1/pointeuses/{pid}").get_data(as_text=True))
+    seen.append(admin_session.patch(f"/api/v1/pointeuses/{pid}",
+                                    json={"comm_key": ck, "odoo_token": secret,
+                                          "port": 4371}).get_data(as_text=True))
+    seen.append(admin_session.post(f"/api/v1/pointeuses/{pid}/token",
+                                   json={"odoo_token": "AUTRE-JETON-777"}
+                                   ).get_data(as_text=True))
+    seen.append(admin_session.get(f"/api/v1/pointeuses/{pid}").get_data(as_text=True))
+    seen.append(_audit_dump(app))
+    blob = "\n".join(seen)
+    for s in (secret, ck, "AUTRE-JETON-777"):
+        assert s not in blob
+    assert "odoo_token_enc" not in blob and "comm_key_enc" not in blob
+
+
+def test_token_change(app, admin_session):
+    from app.models import AuditLog, Pointeuse
+    from app.pointeuse_crypto import decrypt_secret
+    import uuid as _u
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    r = admin_session.post(f"/api/v1/pointeuses/{pid}/token",
+                           json={"odoo_token": " nouveau\n-jeton "})
+    assert r.status_code == 200
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/token",
+                              json={"odoo_token": "  "}).status_code == 400
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        assert decrypt_secret(p.odoo_token_enc) == "nouveau-jeton"
+        a = db.session.query(AuditLog).filter_by(action="pointeuse.token").one()
+        assert "nouveau" not in str(a.details) and "jeton changé" in str(a.details)
+
+
+def test_patch_comm_key_empty_removes_it(app, admin_session):
+    from app.models import AuditLog, Pointeuse
+    import uuid as _u
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses",
+                             json=_payload(site, comm_key=5)).get_json()["id"]
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}", json={"comm_key": ""})
+    assert r.status_code == 200
+    with app.app_context():
+        assert db.session.get(Pointeuse, _u.UUID(pid)).comm_key_enc is None
+        upd = db.session.query(AuditLog).filter_by(action="pointeuse.update").one()
+        assert upd.details["fields"] == ["comm_key"]
+    assert admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()["has_comm_key"] is False
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}",
+                            json={"odoo_url": "http://x", "port": 4371})
+    assert r.status_code == 400
+    r = admin_session.patch(f"/api/v1/pointeuses/{pid}",
+                            json={"port": 4371, "set_clock": True})
+    assert sorted(r.get_json()["changed"]) == ["port", "set_clock"]
+
+
+def test_sync_now_test_unblock(app, admin_session):
+    from app.models import AuditLog, Pointeuse, utcnow
+    from app.pointeuse_scheduler import aware
+    import uuid as _u
+    from datetime import timedelta
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        p.next_due_at = utcnow() + timedelta(hours=1)
+        p.blocked, p.blocked_message = True, "jeton refusé"
+        p.alert_blocked_at = utcnow()
+        db.session.commit()
+    assert admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()["state"] == "bloquee"
+    before = utcnow()
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/sync-now").status_code == 200
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        assert before <= aware(p.next_due_at) <= utcnow()
+        assert p.test_requested is False and p.blocked is True
+        p.next_due_at = utcnow() + timedelta(hours=1)
+        db.session.commit()
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/test").status_code == 200
+    with app.app_context():
+        assert db.session.get(Pointeuse, _u.UUID(pid)).test_requested is True
+    before = utcnow()
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/unblock").status_code == 200
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        assert p.blocked is False and p.blocked_message is None
+        assert p.alert_blocked_at is None and aware(p.next_due_at) >= before
+        acts = {a.action for a in db.session.query(AuditLog)}
+        assert {"pointeuse.sync_now", "pointeuse.test", "pointeuse.unblock",
+                "pointeuse.create"} <= acts
+    assert admin_session.post(f"/api/v1/pointeuses/{_u.uuid4()}/test").status_code == 404
+
+
+def test_missing_key_503(app, admin_session):
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    app.config["POINTEUSES_KEY"] = ""
+    r = admin_session.post("/api/v1/pointeuses", json=_payload(site))
+    assert r.status_code == 503 and r.get_json()["error"] == "POINTEUSES_KEY manquante"
+    r = admin_session.post(f"/api/v1/pointeuses/{pid}/token", json={"odoo_token": "t"})
+    assert r.status_code == 503
+    # Sans clé, la lecture et les actions restent possibles.
+    assert admin_session.get("/api/v1/pointeuses").status_code == 200
+    assert admin_session.post(f"/api/v1/pointeuses/{pid}/sync-now").status_code == 200
+
+
+def test_detail_candidates_attempts_and_delete(app, admin_session):
+    from app.models import Pointeuse, PointeusePc, PointeuseTentative, utcnow
+    import uuid as _u
+    from datetime import timedelta
+    from decimal import Decimal
+
+    site = _mk_site(app)
+    pid = admin_session.post("/api/v1/pointeuses", json=_payload(site)).get_json()["id"]
+    aid, tok = _agent_online(admin_session, app, _u.UUID(site), ["10.216.1.5/24"],
+                             hostname="PC-A")
+    _agent_online(admin_session, app, _u.UUID(site), ["192.168.9.5/24"], hostname="PC-B")
+    with app.app_context():
+        p = db.session.get(Pointeuse, _u.UUID(pid))
+        p.holder_agent_id = _u.UUID(aid)
+        db.session.add(PointeusePc(pointeuse_id=p.id, agent_id=_u.UUID(aid),
+                                   last_fail_kind="odoo_injoignable"))
+        for i in range(55):
+            db.session.add(PointeuseTentative(
+                pointeuse_id=p.id, agent_id=_u.UUID(aid), status="ok", sent=i,
+                started_at=utcnow() - timedelta(minutes=i), duration_s=Decimal("1.5")))
+        db.session.commit()
+    d = admin_session.get(f"/api/v1/pointeuses/{pid}").get_json()
+    assert [c["hostname"] for c in d["candidates"]] == ["PC-A"]
+    assert d["candidates"][0]["role"] == "titulaire"
+    assert d["candidates"][0]["last_fail_kind"] == "odoo_injoignable"
+    assert d["off_network_online"] == ["PC-B"]
+    assert d["holder"]["hostname"] == "PC-A"
+    assert len(d["tentatives"]) == 50
+    assert d["tentatives"][0]["sent"] == 0 and d["tentatives"][0]["duration_s"] == 1.5
+    r = admin_session.delete(f"/api/v1/pointeuses/{pid}")
+    assert r.status_code == 200
+    with app.app_context():
+        assert db.session.query(Pointeuse).count() == 0
+        assert db.session.query(PointeuseTentative).count() == 0
+        assert db.session.query(PointeusePc).count() == 0
+    assert admin_session.get(f"/api/v1/pointeuses/{pid}").status_code == 404
+
+
+def test_list_sorted_by_site_then_name(app, admin_session):
+    s2, s1 = _mk_site(app, "Sahloul"), _mk_site(app, "Alger")
+    for name, s in (("Zeta", s1), ("Beta", s2), ("Alpha", s2)):
+        admin_session.post("/api/v1/pointeuses", json=_payload(s, name=name))
+    rows = admin_session.get("/api/v1/pointeuses").get_json()["pointeuses"]
+    assert [(r["site"]["name"], r["name"]) for r in rows] == [
+        ("Alger", "Zeta"), ("Sahloul", "Alpha"), ("Sahloul", "Beta")]

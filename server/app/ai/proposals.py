@@ -158,15 +158,15 @@ def validate(args, agent_id):
             text = _clean_message_text(args.get("message_text") or "")
             if not text:
                 return None, "message_text requis pour l'action message"
-            preview_cmd = f'msg * "{text}"'
+            preview_shell, preview_cmd = "cmd", f'msg * "{text}"'
             body = {"action": "message", "text": text}
             danger = False
         else:
-            preview_cmd = _QUICK_ACTIONS[action]
+            preview_shell, preview_cmd, _run_as = _QUICK_ACTIONS[action]
             body = {"action": action}
             danger = action in ("restart", "logoff")
         return _mk(kind, agent_id, rationale, danger,
-                   {"shell": "cmd", "command_text": preview_cmd, "timeout": 30},
+                   {"shell": preview_shell, "command_text": preview_cmd, "timeout": 30},
                    base + "/quick-action", body), None
 
     if kind == "run_command":

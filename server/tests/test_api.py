@@ -644,6 +644,59 @@ def test_quick_action_lock(client, admin_session):
     assert cmds[0]["command_text"] == "rundll32.exe user32.dll,LockWorkStation"
 
 
+def test_quick_action_restart_goes_through_powershell(client, admin_session):
+    """« Redemarrer » passe par PowerShell en SYSTEM, avec le vrai code de shutdown.
+
+    En cmd, l'agent lance [cmd.exe, "/c", texte] via subprocess, qui reecrit
+    les guillemets du commentaire de shutdown en \\" : shutdown repondait
+    « Syntaxe » et le bouton n'a jamais redemarre aucun poste (8 echecs sur 8
+    en production). PowerShell recoit le script en -EncodedCommand, intact.
+    """
+    agent_id, token = _enroll(client, "MACHINE-QUICK-RESTART")
+    resp = admin_session.post(
+        f"/api/v1/agents/{agent_id}/quick-action", json={"action": "restart"}
+    )
+    assert resp.status_code == 201, resp.get_data(as_text=True)
+    cmds = client.get(f"/api/v1/agents/{agent_id}/commands",
+                      headers=_auth(token)).get_json()["commands"]
+    assert len(cmds) == 1
+    cmd = cmds[0]
+    assert cmd["shell"] == "powershell"
+    assert cmd["run_as"] == "system"
+    assert "shutdown.exe\" /r /t 5 /c 'TrueSight" in cmd["command_text"]
+    assert cmd["command_text"].rstrip().endswith("exit $LASTEXITCODE")
+
+
+def test_bulk_quick_restart_goes_through_powershell(app, client, admin_session):
+    """L'action groupee « Redemarrer » prend la meme commande que le bouton du poste."""
+    from app.models import Command
+    import uuid as _u
+    a1, _ = _enroll(client, "BULK-RESTART-1")
+    r = admin_session.post("/api/v1/agents/bulk", json={
+        "agent_ids": [a1], "kind": "quick", "action": "restart"})
+    assert r.status_code == 201, r.get_data(as_text=True)
+    cid = r.get_json()["results"][0]["command_id"]
+    with app.app_context():
+        cmd = db.session.get(Command, _u.UUID(cid))
+        assert cmd.shell == "powershell"
+        assert cmd.run_as == "system"
+        assert "shutdown.exe" in cmd.command_text
+
+
+def test_no_cmd_quick_action_carries_double_quotes():
+    """Une action rapide en cmd ne doit contenir AUCUN guillemet double.
+
+    L'agent passe la commande a cmd.exe par subprocess (list2cmdline), qui
+    reecrit chaque " en \\" ; cmd ne connait pas cet echappement et l'argument
+    arrive mutile. C'est exactement ce qui cassait « Redemarrer ».
+    """
+    from app.api_dashboard import _QUICK_ACTIONS
+    for action, (shell, text, _run_as) in _QUICK_ACTIONS.items():
+        assert shell in ("cmd", "powershell"), action
+        if shell == "cmd":
+            assert '"' not in text, (action, text)
+
+
 def test_quick_action_requires_admin(client):
     """Une action rapide sans session admin est refusée (401/403)."""
     agent_id, _ = _enroll(client, "MACHINE-QUICK-NOADMIN")

@@ -747,8 +747,9 @@ def get_remote_session(session_id):
 # --------------------------------------------------------------------------
 # Actions rapides : chaque action est traduite en une commande shell exécutée
 # par l'agent via le pipeline de commandes existant (le résultat se lit comme
-# une commande normale via GET /api/v1/commands/<id>). Toutes utilisent ``cmd``.
-# Chaque action rapide porte sa commande ET son CONTEXTE d'exécution.
+# une commande normale via GET /api/v1/commands/<id>).
+# Chaque action rapide porte son INTERPRÉTEUR, sa commande ET son CONTEXTE
+# d'exécution : (shell, command_text, run_as).
 #
 # L'agent tourne en session 0 : tout ce qu'il y exécute reste invisible pour la
 # personne. « LockWorkStation » y verrouille le bureau de la session 0, et
@@ -757,10 +758,23 @@ def get_remote_session(session_id):
 # Ces actions doivent donc s'exécuter dans la session de l'utilisateur ('user').
 # Le redémarrage, lui, est une action MACHINE : SYSTEM convient (et fonctionne
 # même sans personne connectée).
+#
+# Le redémarrage passe par PowerShell, PAS par cmd : l'agent lance
+# ``[cmd.exe, "/c", texte]`` via subprocess, qui réécrit chaque guillemet du
+# texte en \" — que cmd ne comprend pas. ``shutdown /c "commentaire"`` arrivait
+# donc mutilé et shutdown répondait « Syntaxe » : le bouton « Redémarrer » n'a
+# JAMAIS fonctionné (8 échecs sur 8 en production, de septembre au 03/12/2026).
+# PowerShell reçoit le script en -EncodedCommand : aucun guillemet n'est réécrit.
+# ``exit $LASTEXITCODE`` fait remonter le vrai code de shutdown.
 _QUICK_ACTIONS = {
-    "lock": ("rundll32.exe user32.dll,LockWorkStation", "user"),
-    "restart": ('shutdown /r /t 5 /c "TrueSight: redemarrage demande"', "system"),
-    "logoff": ("shutdown /l", "user"),
+    "lock": ("cmd", "rundll32.exe user32.dll,LockWorkStation", "user"),
+    "restart": (
+        "powershell",
+        "& \"$env:SystemRoot\\System32\\shutdown.exe\" /r /t 5 "
+        "/c 'TrueSight : redemarrage demande'; exit $LASTEXITCODE",
+        "system",
+    ),
+    "logoff": ("cmd", "shutdown /l", "user"),
     # 'message' est construit dynamiquement à partir du champ ``text``.
 }
 # Un message s'affiche sur l'écran de la personne : session utilisateur.
@@ -900,17 +914,18 @@ def quick_action(agent_id):
         text = _clean_message_text(data.get("text") or "")
         if not text:
             return jsonify({"error": "text requis pour l'action message"}), 400
+        shell = "cmd"
         command_text = f'msg * "{text}"'
         timeout_seconds = 15
         run_as = _MESSAGE_RUN_AS
     else:
-        command_text, run_as = _QUICK_ACTIONS[action]
+        shell, command_text, run_as = _QUICK_ACTIONS[action]
         timeout_seconds = 30
 
     cmd = Command(
         agent_id=aid,
         created_by=g.user.id,
-        shell="cmd",
+        shell=shell,
         command_text=command_text,
         status="pending",
         timeout_seconds=timeout_seconds,
@@ -1072,8 +1087,8 @@ def bulk_action():
             shell, command_text, timeout = "cmd", f'msg * "{text}"', 15
             run_as = _MESSAGE_RUN_AS
         else:
-            quick_text, run_as = _QUICK_ACTIONS[action]
-            shell, command_text, timeout = "cmd", quick_text, 30
+            shell, command_text, run_as = _QUICK_ACTIONS[action]
+            timeout = 30
 
     # Un identifiant de LOT commun : c'est lui qui permet de relire les retours
     # des N postes sur un seul écran, au lieu d'ouvrir N fiches.

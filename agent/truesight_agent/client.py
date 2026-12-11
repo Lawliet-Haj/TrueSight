@@ -396,6 +396,20 @@ class ApiClient:
             json_body=result,
         )
 
+    def report_pointeuse_job(self, job_id: str, report: dict) -> ApiResult:
+        """POST /api/v1/agents/{agent_id}/pointeuse-jobs/{job_id} → {ok}.
+
+        Compte rendu d'une tâche de pointeuse (spec pointeuses § 6.4). 409 = tâche
+        d'un autre PC ou déjà close (réservation expirée) : rien à refaire.
+        """
+        if not self._agent_id:
+            return ApiResult(False, error="compte rendu de pointeuse sans agent_id.")
+        return self._request(
+            "POST",
+            f"/agents/{self._agent_id}/pointeuse-jobs/{job_id}",
+            json_body=report,
+        )
+
     # -- Bureau à distance (WebSocket) ----------------------------------------
     @staticmethod
     def derive_ws_base(server_url: str) -> str:

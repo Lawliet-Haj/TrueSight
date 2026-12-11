@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Pointeuses{% endblock %}
+
+{% block content %}
+<div id="pt-root" data-superadmin="{{ '1' if user.role == 'superadmin' else '0' }}"></div>
+<div class="page-head">
+  <div>
+    <div class="label">Pointage · ZKTeco</div>
+    <h1>Pointeuses</h1>
+    <p class="sub">Pointeuses lues par un PC du site — actualisation toutes les 15 secondes</p>
+  </div>
+</div>
+
+{% if user.role == 'superadmin' %}
+<div class="panel" style="margin-bottom:14px">
+  <div class="phead">
+    <svg class="ico"><use href="#i-clock"/></svg>
+    <h2>Ajouter une pointeuse</h2>
+  </div>
+  <div class="pbody">
+    <form id="pt-create" class="user-create" autocomplete="off">
+      <div class="field">
+        <label for="pt-name">Nom</label>
+        <input type="text" id="pt-name" class="input" maxlength="120" placeholder="Sahloul 1" required>
+      </div>
+      <div class="field">
+        <label for="pt-site">Emplacement</label>
+        <select id="pt-site" class="input" required></select>
+      </div>
+      <div class="field">
+        <label for="pt-ip">Adresse IP</label>
+        <input type="text" id="pt-ip" class="input mono" placeholder="10.216.1.21" required>
+      </div>
+      <div class="field grow">
+        <label for="pt-url">Adresse Odoo (https://, facultative)</label>
+        <input type="text" id="pt-url" class="input mono" placeholder="https://…">
+      </div>
+      <div class="field">
+        <label for="pt-token">Jeton Odoo (facultatif)</label>
+        <input type="password" id="pt-token" class="input" autocomplete="new-password">
+      </div>
+      <div class="field"><label><input type="checkbox" id="pt-active"> Active</label></div>
+      <button type="submit" class="btn go">Ajouter</button>
+      <span class="form-msg" id="pt-msg"></span>
+    </form>
+    <p class="sub" style="margin:10px 0 0">Ajoutez la pointeuse inactive, lancez « Tester la lecture » depuis sa fiche,
+      puis donnez-lui son jeton Odoo et activez-la. Sans jeton ni adresse Odoo, elle ne se synchronise jamais.</p>
+  </div>
+</div>
+{% endif %}
+
+<div class="panel">
+  <div class="phead">
+    <svg class="ico"><use href="#i-clock"/></svg>
+    <h2>Pointeuses</h2>
+    <span class="tag" id="pt-count">—</span>
+  </div>
+  <div class="scroll-y sticky-head" style="max-height:none">
+    <table>
+      <thead>
+        <tr>
+          <th>Nom</th>
+          <th>IP</th>
+          <th>État</th>
+          <th>Dernière synchro</th>
+          <th>PC</th>
+          <th>Écart d'horloge</th>
+          <th>Pointages</th>
+          <th>Mémoire</th>
+        </tr>
+      </thead>
+      <tbody id="pt-body">
+        <tr><td colspan="8" class="empty-cell">Chargement…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/pointeuses.js') }}"></script>
+{% endblock %}

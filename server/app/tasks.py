@@ -4,7 +4,10 @@ Un unique thread daemon :
 - toutes les 60 s : passe en ``timeout`` les commandes remises dont le résultat
   n'arrivera plus — agent disparu pendant l'exécution (cf. ``command_expiry``) ;
 - toutes les 60 s : évalue les règles d'alerte (offline, disk_low, cpu_high, ram_high) ;
-- une fois par jour : purge les métriques plus anciennes que ``METRICS_RETENTION_DAYS`` ;
+- toutes les 60 s : libère les réservations de pointeuse restées sans compte rendu
+  et tient à jour « En attente d'un PC » (cf. ``pointeuse_scheduler``) ;
+- une fois par jour : purge les métriques plus anciennes que ``METRICS_RETENTION_DAYS``
+  et les tentatives de pointeuse de plus de 30 jours ;
 - toutes les ``WATCHDOG_PING_INTERVAL_SECONDS`` : émet un signal de vie vers une
   veille externe (cf. ``_ping_watchdog``) — seul moyen d'être alerté quand le
   superviseur lui-même est tombé.
@@ -22,6 +25,7 @@ from .command_expiry import expire_lost_commands
 from .extensions import db
 from .models import Metric
 from .models import utcnow
+from .pointeuse_scheduler import expire_leases, purge_tentatives, refresh_waiting
 
 _logger = logging.getLogger("truesight.tasks")
 
@@ -80,16 +84,28 @@ def _run_loop(app):
             cycle_ok = False
             _logger.exception("Erreur durant l'évaluation des alertes")
 
-        # --- Purge quotidienne des métriques ---
+        # --- Pointeuses : réservations sans compte rendu, attente d'un PC ---
+        try:
+            with app.app_context():
+                expire_leases(utcnow())
+                refresh_waiting(utcnow())
+        except Exception:  # robustesse : la boucle continue
+            _logger.exception("Erreur durant le suivi des pointeuses")
+
+        # --- Purge quotidienne (métriques, tentatives de pointeuse) ---
         now = time.monotonic()
         if now - last_purge >= _PURGE_INTERVAL_SECONDS:
             try:
                 with app.app_context():
                     _purge_metrics(app)
-                last_purge = now
             except Exception:  # pragma: no cover - robustesse
                 _logger.exception("Erreur durant la purge des métriques")
-                last_purge = now  # évite de boucler en erreur immédiate
+            try:
+                with app.app_context():
+                    purge_tentatives(utcnow())
+            except Exception:  # pragma: no cover - robustesse
+                _logger.exception("Erreur durant la purge des tentatives de pointeuse")
+            last_purge = now  # même en erreur : évite de boucler en erreur immédiate
 
         # --- Signal de vie vers la veille externe ---
         now = time.monotonic()
@@ -137,8 +153,11 @@ def _purge_metrics(app):
 
 
 def run_once(app):
-    """Exécute un cycle complet (commandes perdues + alertes + purge) — utile pour les tests."""
+    """Exécute un cycle complet (commandes perdues + alertes + pointeuses + purges) — utile pour les tests."""
     with app.app_context():
         expire_lost_commands()
         evaluate_all(app)
+        expire_leases(utcnow())
+        refresh_waiting(utcnow())
         _purge_metrics(app)
+        purge_tentatives(utcnow())

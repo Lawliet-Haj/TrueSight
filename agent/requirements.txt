@@ -37,3 +37,7 @@ numpy>=1.26  # requis par PyTurboJPEG (chemin TurboJPEG.encode).
 # ----------------------------------------------------------------------------
 # Outil de build (développement uniquement) : production de l'exécutable .exe.
 pyinstaller>=6.3
+# ----------------------------------------------------------------------------
+# Lecture des pointeuses ZKTeco : utilisé SEULEMENT par truesight_pointeuse
+# (programme séparé, GPL-2.0). truesight_agent ne l'importe jamais.
+pyzk==0.9

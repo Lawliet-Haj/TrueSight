@@ -61,12 +61,19 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 
 # ENROLLMENT_TOKEN (secret d'enrôlement partagé, à pousser aux agents)
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+
+# POINTEUSES_KEY (clé Fernet : chiffre les jetons Odoo et Comm Key des pointeuses)
+python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 ```
 
 Éditez `.env` et renseignez au minimum :
 
 - `SECRET_KEY` et `ENROLLMENT_TOKEN` (valeurs générées ci-dessus) ;
 - `ADMIN_EMAIL` / `ADMIN_PASSWORD` (compte admin initial) ;
+- `POINTEUSES_KEY` si des pointeuses ZKTeco doivent être lues (sans elle, le serveur
+  refuse d'en enregistrer). Générée **une fois** et gardée avec la sauvegarde du
+  `.env` : changée ou perdue, les jetons Odoo et Comm Key enregistrés sont à
+  ressaisir. `POINTEUSES_ENABLED=false` coupe toutes les tâches de pointeuse ;
 - éventuellement `N8N_WEBHOOK_URL` (alertes) et les seuils.
 
 > Le `.env` n'est jamais commité (présent dans `.gitignore`).

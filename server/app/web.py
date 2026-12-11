@@ -407,6 +407,21 @@ def audit_page():
     return render_template("audit.html", user=g.user)
 
 
+@bp.get("/pointeuses")
+@admin_required
+def pointeuses_page():
+    """Pointeuses ZKTeco par emplacement (lecture : admin ; réglages : superadmin)."""
+    return render_template("pointeuses.html", user=g.user)
+
+
+@bp.get("/pointeuses/<pointeuse_id>")
+@admin_required
+def pointeuse_detail_page(pointeuse_id):
+    """Fiche d'une pointeuse : réglages, PC candidats, tentatives, actions."""
+    return render_template("pointeuse_detail.html", user=g.user,
+                           pointeuse_id=pointeuse_id)
+
+
 @bp.get("/alerts")
 @login_required
 def alerts_page():

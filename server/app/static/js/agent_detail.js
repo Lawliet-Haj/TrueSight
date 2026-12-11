@@ -145,6 +145,10 @@
     } else {
       html += '<div class="dl-empty">Inventaire matériel non encore collecté.</div>';
     }
+    if (d.local_ipv4 && d.local_ipv4.length) {
+      html += '<div class="kv"><dt>IP locales</dt><dd class="mono">' +
+        d.local_ipv4.map(esc).join("<br>") + "</dd></div>";
+    }
     html += kv("Logiciels", d.software_count != null ? d.software_count : "—");
     el.innerHTML = html;
   }

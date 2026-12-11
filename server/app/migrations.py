@@ -56,6 +56,8 @@ def ensure_schema():
         # Contexte d'alerte (ex. service_down : quels services). Tables nouvelles
         # (agent_services, service_watches, remediation_attempts) créées par create_all.
         "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS context jsonb",
+        # Adresses IPv4 locales du poste (choix d'un PC pour une pointeuse).
+        "ALTER TABLE agents ADD COLUMN IF NOT EXISTS local_ipv4 jsonb",
     ]
     for stmt in statements:
         try:

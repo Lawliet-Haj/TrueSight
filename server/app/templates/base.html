@@ -43,6 +43,12 @@
        class="navi {% if request.endpoint == 'web.alerts_page' %}on{% endif %}"
        title="Alertes" aria-label="Alertes"><svg><use href="#i-bell"/></svg></a>
 
+    {% if user.role in ('admin', 'superadmin') %}
+    <a href="{{ url_for('web.pointeuses_page') }}"
+       class="navi {% if request.endpoint in ('web.pointeuses_page', 'web.pointeuse_detail_page') %}on{% endif %}"
+       title="Pointeuses" aria-label="Pointeuses"><svg><use href="#i-clock"/></svg></a>
+    {% endif %}
+
     <a href="{{ url_for('web.inventory_page') }}"
        class="navi {% if request.endpoint == 'web.inventory_page' %}on{% endif %}"
        title="Inventaire logiciel" aria-label="Inventaire logiciel"><svg><use href="#i-box"/></svg></a>

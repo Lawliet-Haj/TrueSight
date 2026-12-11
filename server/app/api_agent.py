@@ -3,7 +3,9 @@
 Tous les endpoints sont sous ``/api/v1``. Auth ``Bearer <agent_token>`` sauf
 ``/enroll`` (qui s'appuie sur le ``enrollment_token`` partagé dans le corps).
 """
+import ipaddress
 import time
+import uuid
 from collections import defaultdict
 from datetime import date, timedelta, timezone
 from threading import Lock
@@ -26,6 +28,7 @@ from .models import (
     User,
 )
 from .models import utcnow
+from .pointeuse_scheduler import handle_report, jobs_for_agent
 from .security import (
     agent_required,
     agent_required_by_command,
@@ -385,6 +388,10 @@ def heartbeat(agent_id):
         agent.agent_version = data["agent_version"]
     if isinstance(data.get("hostname"), str) and data["hostname"]:
         agent.hostname = data["hostname"]
+    # IP locales (IPv4) : absent = colonne inchangée.
+    ips = _clean_local_ipv4(data.get("local_ipv4"))
+    if ips is not None:
+        agent.local_ipv4 = ips
 
     metric = Metric(
         agent_id=agent.id,
@@ -424,18 +431,29 @@ def heartbeat(agent_id):
     remote_session = _remote_session_for_agent(agent, "/ws/remote/agent")
     # Signalisation auto-update : présent si une release plus récente est publiée.
     agent_update = _agent_update_for(agent)
-    return (
-        jsonify(
-            {
-                "ok": True,
-                "pending_commands": pending_count,
-                "config": config,
-                "remote_session": remote_session,
-                "agent_update": agent_update,
-            }
-        ),
-        200,
-    )
+    body = {
+        "ok": True,
+        "pending_commands": pending_count,
+        "config": config,
+        "remote_session": remote_session,
+        "agent_update": agent_update,
+    }
+    # Tâches de lecture de pointeuse : clé présente seulement si non vide.
+    # Isolé : une panne du planificateur ne doit jamais casser le battement.
+    # Les tâches sont remises même si une mise à jour est annoncée (décision R12) :
+    # seul le premier candidat peut réserver, donc retenir les tâches d'un PC qui ne
+    # parvient pas à se mettre à jour bloquerait la pointeuse pour tous. Une tâche
+    # perdue pendant la bascule expire (« sans compte rendu ») et le suivant la prend.
+    pointeuse_jobs = []
+    try:
+        pointeuse_jobs = jobs_for_agent(agent, utcnow())
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        current_app.logger.exception("pointeuses : remise des tâches impossible")
+        pointeuse_jobs = []
+    if pointeuse_jobs:
+        body["pointeuse_jobs"] = pointeuse_jobs
+    return jsonify(body), 200
 
 
 def _agent_has_live_session(agent: Agent) -> bool:
@@ -491,6 +509,29 @@ def _agent_update_for(agent: Agent) -> dict | None:
         "sha256": rel.sha256,
         "size": rel.size,
     }
+
+
+def _clean_local_ipv4(raw):
+    """Adresses IPv4 valides (forme normalisée, 16 au plus) ; None si la clé est absente
+    ou n'est pas une liste. Les chaînes invalides ou IPv6 sont ignorées en silence, ainsi
+    que 0.0.0.0 et les réseaux plus larges qu'un /8 : ils feraient d'un PC le candidat de
+    pointeuses qui ne sont pas sur son réseau."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            iface = ipaddress.ip_interface(item.strip())
+        except ValueError:
+            continue
+        if iface.version != 4 or iface.ip.is_unspecified or iface.network.prefixlen < 8:
+            continue
+        out.append(str(iface))
+        if len(out) >= 16:
+            break
+    return out
 
 
 def _safe_int(value):
@@ -713,6 +754,28 @@ def post_result(command_id):
 
     db.session.commit()
     return jsonify({"ok": True}), 200
+
+
+# --------------------------------------------------------------------------
+# POST /agents/{agent_id}/pointeuse-jobs/{job_id} : compte rendu d'une lecture
+# --------------------------------------------------------------------------
+@bp.post("/agents/<agent_id>/pointeuse-jobs/<job_id>")
+@agent_required
+def pointeuse_report(agent_id, job_id):
+    """Compte rendu d'une tâche de pointeuse (spec § 6.4).
+
+    400 : corps qui n'est pas un objet JSON ; 404 : tâche inconnue ; 409 : tâche
+    d'un autre PC ou déjà close. Dans ces trois cas, rien n'est modifié.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "corps JSON (objet) attendu"}), 400
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except ValueError:
+        return jsonify({"error": "tâche introuvable"}), 404
+    payload, code = handle_report(g.agent, job_uuid, data, utcnow())
+    return jsonify(payload), code
 
 
 def _truncate(text: str, max_bytes: int) -> str:

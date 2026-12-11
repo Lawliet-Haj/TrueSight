@@ -173,7 +173,11 @@ se perd si une synchro saute).
 1. `hello` à Odoo (heure juste, `last_seq`, date de reprise). Odoo injoignable → compte rendu
    `odoo_injoignable`, fin.
 2. Lecture de la pointeuse (l'heure en dernier). Remise à l'heure seulement si la tâche le demande et
-   que l'écart dépasse le seuil.
+   que l'écart dépasse le seuil. **L'heure est relue après la remise (R13)** : elle n'est dite faite
+   (`clock_set`) que si l'écart restant est d'au plus 5 s. Sinon le programme rend
+   `clock_set_ignored`, la synchro reste réussie et son compte rendu porte le message « Remise à
+   l'heure sans effet… ». Vécu le 11/12/2026 : la X628-C de Tana accuse réception de la commande
+   sans changer son horloge (avec ou sans `refresh_data`, avec ou sans mise en pause).
 3. Préparation et envoi par lots de 500 comme le relais (`preparer`, `premier_a_envoyer`, retour à 0
    si la pointeuse garde moins de pointages que `last_seq`), personnes dans le dernier lot.
    **Mémoire effacée ou réécrite** (choix de Claude) : reprendre au `last_seq` suppose que la liste de la

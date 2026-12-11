@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from truesight_agent.pointeuse import envoi
+from truesight_agent.pointeuse import envoi, tache
 from truesight_agent.pointeuse.lecteur import LecteurErreur
 from truesight_agent.pointeuse.odoo import OdooErreur
 from truesight_agent.pointeuse.tache import executer
@@ -182,6 +182,31 @@ def test_sync_job_asks_clock_reset_only_when_job_says_so():
     demande = lire.demandes[0][0]
     assert demande["set_clock"] is True and demande["clock_threshold_s"] == 45
     assert rapport["clock_set"] is True and rapport["clock_offset_s"] == -75
+
+
+def test_ignored_clock_reset_is_said_in_the_report():
+    # La pointeuse a accusé réception de la remise à l'heure sans changer son horloge : la
+    # synchro reste réussie, mais le compte rendu ne dit pas « remise faite » et l'explique.
+    lire = FauxLire(lecture(pointages(2), clock_set=False, clock_set_ignored=True,
+                            clock_offset_s=-75))
+    rapport = lancer(tache_sync(set_clock=True), lire, FauxOdoo(last_seq=2))
+    assert rapport["ok"] is True and rapport["error_kind"] is None
+    assert rapport["clock_set"] is False and rapport["clock_offset_s"] == -75
+    assert rapport["message"] == tache.MESSAGE_REMISE_SANS_EFFET
+
+
+def test_report_has_no_message_when_clock_reset_took():
+    lire = FauxLire(lecture(pointages(2), clock_set=True, clock_offset_s=-75))
+    rapport = lancer(tache_sync(set_clock=True), lire, FauxOdoo(last_seq=2))
+    assert rapport["ok"] is True and rapport["message"] is None
+
+
+def test_failure_message_wins_over_ignored_clock_reset():
+    lire = FauxLire(lecture(pointages(2), clock_set_ignored=True))
+    odoo = FauxOdoo(last_seq=0, erreur_sync=OdooErreur("odoo_injoignable", "Odoo ne répond pas"))
+    rapport = lancer(tache_sync(set_clock=True), lire, odoo)
+    assert rapport["ok"] is False and rapport["error_kind"] == "odoo_injoignable"
+    assert rapport["message"] == "Odoo ne répond pas"
 
 
 def test_sync_without_new_punch_still_sends_users():

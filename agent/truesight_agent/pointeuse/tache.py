@@ -27,6 +27,8 @@ APPEL_ODOO_S = 60     # délai d'un appel à Odoo, borné par le temps restant
 SEUIL_HORLOGE_S = 60  # seuil de remise à l'heure par défaut
 MESSAGE_DELAI = "Délai de la tâche dépassé (fin de la réservation proche)"
 MESSAGE_SANS_DUREE = "Tâche sans durée de réservation lisible (expires_in_s)"
+MESSAGE_REMISE_SANS_EFFET = ("Remise à l'heure sans effet : la pointeuse a accusé réception "
+                             "mais son horloge n'a pas changé")
 _ERREURS_LECTURE = {"pointeuse_injoignable", "pointeuse_refuse", "pointeuse_erreur"}
 
 
@@ -79,7 +81,8 @@ def executer(job: dict, recu: float | None = None, lire=lecteur.lire,
             _tester(job, rapport, limite, monotonic, lire)
         else:
             raise _Echec("pointeuse_erreur", "Tâche de nature inconnue")
-        rapport.update(ok=True, error_kind=None, message=None)
+        # Réussie ; le seul message d'une réussite est la remise à l'heure restée sans effet.
+        rapport.update(ok=True, error_kind=None)
     except _Echec as echec:
         rapport.update(ok=False, error_kind=echec.kind, message=echec.message)
     except Exception as exc:  # noqa: BLE001 - jamais d'exception qui remonte
@@ -122,6 +125,8 @@ def _copier(rapport: dict, sortie: dict) -> None:
                 "record_capacity", "clock_offset_s"):
         rapport[cle] = sortie.get(cle)
     rapport["clock_set"] = bool(sortie.get("clock_set"))
+    if sortie.get("clock_set_ignored"):
+        rapport["message"] = MESSAGE_REMISE_SANS_EFFET
 
 
 def _verifier(sortie: dict) -> None:

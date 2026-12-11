@@ -7,6 +7,9 @@ import time
 from datetime import datetime, timedelta
 
 FORMAT = "%Y-%m-%d %H:%M:%S"
+# Après une remise à l'heure, écart toléré pour la dire faite. Une pointeuse peut accuser
+# réception de la commande sans changer son horloge (X628-C de Tana, 11/12/2026).
+TOLERANCE_REMISE_S = 5
 
 
 def _classer(exc, connecte=False):
@@ -30,6 +33,7 @@ def _sortie_vide():
         "ok": False, "error_kind": None, "message": None,
         "serial": None, "device_name": None, "firmware": None, "platform": None,
         "device_time": None, "clock_offset_s": None, "clock_set": False,
+        "clock_set_ignored": False,
         "record_count": None, "record_capacity": None, "user_count": None,
     }
 
@@ -77,8 +81,13 @@ def run(request, zk_factory=None, monotonic=time.monotonic):
             out["clock_offset_s"] = ecart
             if request.get("set_clock") and abs(ecart) > request.get("clock_threshold_s", 60):
                 conn.set_time(juste.replace(microsecond=0))
-                out["clock_set"] = True
+                # L'accusé de réception ne prouve rien : on relit, et la remise n'est dite
+                # faite que si l'écart a disparu.
                 heure = conn.get_time()
+                juste = datetime.strptime(cible, FORMAT) + timedelta(seconds=monotonic() - debut)
+                faite = abs((heure - juste).total_seconds()) <= TOLERANCE_REMISE_S
+                out["clock_set"] = faite
+                out["clock_set_ignored"] = not faite
         out["device_time"] = heure.strftime(FORMAT)
         out["ok"] = True
     except Exception as exc:  # noqa: BLE001 - tout est rendu en JSON

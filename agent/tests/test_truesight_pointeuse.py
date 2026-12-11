@@ -26,11 +26,12 @@ REQ = {
 
 class FakeConn:
     def __init__(self, ip, port=4370, timeout=60, password=0, ommit_ping=False,
-                 ecart_s=0, connect_exc=None, read_exc=None):
+                 ecart_s=0, connect_exc=None, read_exc=None, set_time_ignored=False):
         self.args = dict(ip=ip, port=port, timeout=timeout, password=password,
                          ommit_ping=ommit_ping)
         self.connect_exc = connect_exc
         self.read_exc = read_exc
+        self.set_time_ignored = set_time_ignored
         self.time = datetime.strptime(CIBLE, FMT) + timedelta(seconds=ecart_s)
         self.set_time_calls = []
         self.disconnected = 0
@@ -65,7 +66,8 @@ class FakeConn:
 
     def set_time(self, t):
         self.set_time_calls.append(t)
-        self.time = t
+        if not self.set_time_ignored:   # la X628-C de Tana accuse réception sans rien changer
+            self.time = t
 
     def disconnect(self):
         self.disconnected += 1
@@ -129,6 +131,27 @@ def test_clock_set_only_above_threshold():
     assert f.made[0].set_time_calls[0] == datetime.strptime(CIBLE, FMT)
     assert out["clock_offset_s"] == -120
     assert out["device_time"] == CIBLE  # heure relue après la remise
+
+
+def test_clock_reset_that_took_is_not_flagged_ignored():
+    out = run({**REQ, "set_clock": True}, zk_factory=factory(ecart_s=-120), monotonic=fixe())
+    assert out["clock_set"] is True and out["clock_set_ignored"] is False
+
+
+def test_clock_reset_ignored_by_device_is_not_reported_done():
+    # Vécu le 11/12/2026 sur la X628-C de Tana : `set_time` rend un accusé, l'horloge ne bouge pas.
+    f = factory(ecart_s=-120, set_time_ignored=True)
+    out = run({**REQ, "set_clock": True}, zk_factory=f, monotonic=fixe())
+    assert len(f.made[0].set_time_calls) == 1
+    assert out["ok"] is True
+    assert out["clock_set"] is False and out["clock_set_ignored"] is True
+    assert out["clock_offset_s"] == -120
+    assert out["device_time"] == "2026-12-02 09:58:00"   # l'heure relue, inchangée
+
+
+def test_no_reset_asked_means_nothing_ignored():
+    out = run(REQ, zk_factory=factory(ecart_s=3600), monotonic=fixe())
+    assert out["clock_set"] is False and out["clock_set_ignored"] is False
 
 
 def test_elapsed_time_counts_in_offset():

@@ -24,15 +24,29 @@ REQ = {
 }
 
 
+class FakeDevice:
+    """L'horloge de la pointeuse, partagée par toutes les connexions qu'on lui ouvre.
+
+    `remise` : « aussitot » (la nouvelle heure se lit dans la même connexion), « connexion
+    suivante » (elle ne se lit qu'à la connexion d'après : X628-C de Tana, essai du 15/12/2026)
+    ou « ignoree » (l'horloge ne bouge jamais).
+    """
+
+    def __init__(self, ecart_s=0, remise="aussitot"):
+        self.time = datetime.strptime(CIBLE, FMT) + timedelta(seconds=ecart_s)
+        self.remise = remise
+        self.en_attente = None
+
+
 class FakeConn:
     def __init__(self, ip, port=4370, timeout=60, password=0, ommit_ping=False,
-                 ecart_s=0, connect_exc=None, read_exc=None, set_time_ignored=False):
+                 device=None, connect_exc=None, read_exc=None):
         self.args = dict(ip=ip, port=port, timeout=timeout, password=password,
                          ommit_ping=ommit_ping)
+        self.device = device or FakeDevice()
         self.connect_exc = connect_exc
         self.read_exc = read_exc
-        self.set_time_ignored = set_time_ignored
-        self.time = datetime.strptime(CIBLE, FMT) + timedelta(seconds=ecart_s)
+        self.time = self.device.time      # heure que CETTE connexion lit
         self.set_time_calls = []
         self.disconnected = 0
         self.users = 3
@@ -42,6 +56,9 @@ class FakeConn:
     def connect(self):
         if self.connect_exc:
             raise self.connect_exc
+        if self.device.en_attente is not None:   # appliquée à la connexion suivante
+            self.device.time, self.device.en_attente = self.device.en_attente, None
+        self.time = self.device.time
         return self
 
     def get_serialnumber(self): return "SN123"
@@ -66,21 +83,27 @@ class FakeConn:
 
     def set_time(self, t):
         self.set_time_calls.append(t)
-        if not self.set_time_ignored:   # la X628-C de Tana accuse réception sans rien changer
-            self.time = t
+        if self.device.remise == "aussitot":
+            self.device.time = self.time = t
+        elif self.device.remise == "connexion suivante":
+            self.device.en_attente = t
 
     def disconnect(self):
         self.disconnected += 1
 
 
-def factory(**kw):
+def factory(ecart_s=0, remise="aussitot", reconnect_exc=None, **kw):
+    """Fabrique de connexions à UNE pointeuse ; `reconnect_exc` fait échouer la 2e connexion."""
     made = []
+    device = FakeDevice(ecart_s, remise)
 
     def f(ip, **k):
-        c = FakeConn(ip, **k, **kw)
+        exc = reconnect_exc if made and reconnect_exc else kw.get("connect_exc")
+        c = FakeConn(ip, **k, device=device, **{**kw, "connect_exc": exc})
         made.append(c)
         return c
     f.made = made
+    f.device = device
     return f
 
 
@@ -139,14 +162,44 @@ def test_clock_reset_that_took_is_not_flagged_ignored():
 
 
 def test_clock_reset_ignored_by_device_is_not_reported_done():
-    # Vécu le 11/12/2026 sur la X628-C de Tana : `set_time` rend un accusé, l'horloge ne bouge pas.
-    f = factory(ecart_s=-120, set_time_ignored=True)
+    # Une pointeuse qui accuse réception sans jamais changer son horloge, même relue sur une
+    # nouvelle connexion.
+    f = factory(ecart_s=-120, remise="ignoree")
     out = run({**REQ, "set_clock": True}, zk_factory=f, monotonic=fixe())
     assert len(f.made[0].set_time_calls) == 1
     assert out["ok"] is True
     assert out["clock_set"] is False and out["clock_set_ignored"] is True
     assert out["clock_offset_s"] == -120
     assert out["device_time"] == "2026-12-02 09:58:00"   # l'heure relue, inchangée
+
+
+def test_clock_reset_seen_only_on_next_connection_is_reported_done():
+    # Essai du 15/12/2026 sur la X628-C de Tana : relue dans la même connexion, l'heure n'a pas
+    # bougé ; relue sur une nouvelle connexion, elle est juste. Le « sans effet » était faux.
+    f = factory(ecart_s=-120, remise="connexion suivante")
+    out = run({**REQ, "set_clock": True}, zk_factory=f, monotonic=fixe())
+    assert out["ok"] is True
+    assert out["clock_set"] is True and out["clock_set_ignored"] is False
+    assert out["clock_offset_s"] == -120          # l'écart trouvé AVANT la remise
+    assert out["device_time"] == CIBLE            # l'heure relue après la remise
+    assert len(f.made) == 2                       # relue sur une nouvelle connexion…
+    assert f.made[1].args == f.made[0].args       # …ouverte avec les mêmes réglages
+    assert [c.disconnected for c in f.made] == [1, 1]
+    assert len(out["records"]) == 2
+
+
+def test_lost_reconnection_after_reset_keeps_the_reading():
+    # Les pointages lus valent mieux que la preuve de la remise : une reconnexion ratée ne fait
+    # pas échouer la lecture, et la remise n'est dite ni faite ni ignorée (la suivante le dira).
+    f = factory(ecart_s=-120, remise="connexion suivante",
+                reconnect_exc=ZKNetworkError("timed out"))
+    out = run({**REQ, "set_clock": True}, zk_factory=f, monotonic=fixe())
+    assert out["ok"] is True and out["error_kind"] is None
+    assert len(out["records"]) == 2
+    assert out["clock_set"] is False and out["clock_set_ignored"] is False
+    assert out["clock_offset_s"] == -120
+    assert out["device_time"] == "2026-12-02 09:58:00"   # la dernière heure vraiment lue
+    assert f.made[0].disconnected == 1 and f.made[1].disconnected == 0
 
 
 def test_no_reset_asked_means_nothing_ignored():

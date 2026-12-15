@@ -132,7 +132,10 @@ récupère les commandes en attente et renvoie leurs résultats.
 # système (WASAPI loopback). 1.1.2 : navigation à distance (curseur, verrou
 # saisie, Ctrl+Alt+Suppr, lock sortie, écran de confidentialité). 1.1.1 : capture
 # DXGI (écran noir au login). Un numéro supérieur déclenche l'auto-update.
-__version__ = "1.6.0"
+# 1.6.1 : la remise à l'heure d'une pointeuse est vérifiée sur une NOUVELLE connexion
+# (la X628-C de Tana ne montre sa nouvelle heure qu'à la connexion suivante : elle
+# passait à tort pour « sans effet », essai du 15/12/2026).
+__version__ = "1.6.1"
 
 # Nom du service Windows (référencé par service.py et install-service.ps1).
 SERVICE_NAME = "TrueSightAgent"

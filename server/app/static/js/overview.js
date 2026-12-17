@@ -64,7 +64,7 @@
 
   var PROBLEM_ICON = {
     offline: "i-unplug", disk_low: "i-hdd", cpu_high: "i-cpu", ram_high: "i-cpu",
-    updates: "i-download", defender: "i-shield",
+    service_down: "i-cog", updates: "i-download", defender: "i-shield",
   };
   var PROBLEM_HREF = {
     offline: "/agents?status=offline",

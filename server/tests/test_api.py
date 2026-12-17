@@ -1789,6 +1789,40 @@ def test_overview_and_health(client, admin_session):
     assert ag["health"] == "healthy" and "name" in ag
 
 
+def test_every_alert_type_has_labels(app):
+    """Chaque type de règle d'alerte a son libellé FR (sinon « service_down » brut s'affiche)."""
+    from types import SimpleNamespace
+
+    from app.health import _REASON_LABELS, PROBLEM_LABELS, agent_health
+    from app.models import AlertRule, utcnow
+
+    with app.app_context():
+        types = {r.type for r in db.session.query(AlertRule).all()}
+    assert "service_down" in types
+    for t in types:
+        assert t in PROBLEM_LABELS and t in _REASON_LABELS, t
+
+    agent = SimpleNamespace(last_seen_at=utcnow())
+    status, reasons = agent_health(agent, None, {"service_down"}, {"OFFLINE_THRESHOLD_SECONDS": 300})
+    assert status == "warning" and reasons == ["service arrêté"]
+
+
+def test_overview_labels_service_down(app, client, admin_session):
+    """Vue d'ensemble : un service arrêté est libellé « Service arrêté », pas « service_down »."""
+    import uuid
+
+    from app.models import Alert, AlertRule
+
+    a, _ = _enroll(client, "MACHINE-SVC-LABEL")
+    with app.app_context():
+        rule = db.session.query(AlertRule).filter_by(type="service_down").one()
+        db.session.add(Alert(rule_id=rule.id, agent_id=uuid.UUID(a), context={"services": ["Spooler"]}))
+        db.session.commit()
+    ov = admin_session.get("/api/v1/overview").get_json()
+    svc = [p for p in ov["problems"] if p["type"] == "service_down"]
+    assert svc and svc[0]["label"] == "Service arrêté" and svc[0]["count"] == 1
+
+
 def test_socle_permissions(app, client, admin_session):
     """Lecture pour tous, mutations réservées aux admins."""
     a, _ = _enroll(client, "M-PERM")

@@ -5,7 +5,7 @@ page Alertes et éviter de dupliquer la logique de seuils :
 
 - **présence** : un poste hors ligne (pas de heartbeat récent) est ``unknown`` ;
 - **alertes actives** (non résolues) : ``disk_low`` / ``offline`` → ``critical``,
-  ``cpu_high`` / ``ram_high`` → ``warning`` ;
+  ``cpu_high`` / ``ram_high`` / ``service_down`` → ``warning`` ;
 - **métriques live** (dernier heartbeat) : CPU/RAM au-dessus du seuil → ``warning``
   même si l'alerte persistée n'a pas encore été matérialisée par le thread de fond.
 
@@ -21,6 +21,7 @@ PROBLEM_LABELS = {
     "disk_low": "Disque faible",
     "cpu_high": "CPU élevé",
     "ram_high": "RAM élevée",
+    "service_down": "Service arrêté",
 }
 
 # Catégories considérées critiques pour la santé du poste.
@@ -32,6 +33,7 @@ _REASON_LABELS = {
     "disk_low": "disque faible",
     "cpu_high": "CPU élevé",
     "ram_high": "RAM élevée",
+    "service_down": "service arrêté",
 }
 
 _SEVERITY_RANK = {"healthy": 0, "warning": 1, "critical": 2, "unknown": 3}
